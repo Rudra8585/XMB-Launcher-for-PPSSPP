@@ -20,3 +20,8 @@ target_compile_options(at3_standalone PRIVATE -O2 -w)
 add_library(xmbnative SHARED atrac_jni.cpp)
 target_include_directories(xmbnative PRIVATE ${AT3})
 target_link_libraries(xmbnative at3_standalone log)
+
+# Real-ESRGAN compact network for upscaling PSP icons and backdrops (see upscale_jni.cpp).
+add_library(xmbupscale SHARED upscale_jni.cpp)
+target_compile_options(xmbupscale PRIVATE -O3)
+target_link_libraries(xmbupscale log)

@@ -22,10 +22,119 @@ class Prefs(ctx: Context) {
         get() = sp.getString("folders", null)?.split('\n')?.filter { it.isNotEmpty() }?.map(Uri::parse)
             ?: listOfNotNull(sp.getString("folder", null)?.let(Uri::parse))
         set(v) = sp.edit().putString("folders", v.joinToString("\n")).remove("folder").apply()
+    /** Folders scanned for [c]'s games; PSP keeps the original setting. */
+    fun folders(c: Console): List<Uri> = if (c == Console.PSP) gameFolders
+        else sp.getString("folders_${c.key}", "")!!.split('\n').filter { it.isNotEmpty() }.map(Uri::parse)
+    fun setFolders(c: Console, v: List<Uri>) {
+        if (c == Console.PSP) gameFolders = v
+        else sp.edit().putString("folders_${c.key}", v.joinToString("\n")).apply()
+    }
+    /** The emulator app picked for [c] (not PSP, which has [emulator]); null = the first known one installed. */
+    fun emulatorFor(c: Console): String? = sp.getString("emu_${c.key}", null)
+        // The PSP's choice from before every console had its own: PPSSPP or PPSSPP Gold.
+        ?: if (c == Console.PSP) when (sp.getString("emulator", "auto")) {
+            "free" -> Ppsspp.FREE
+            "gold" -> Ppsspp.GOLD
+            else -> null
+        } else null
+    /** Whether the app was set up before (a game folder chosen), from before the menu started empty. */
+    private fun usedBefore() = sp.all.keys.any { it == "folders" || it.startsWith("folders_") || it == "apps" }
+    fun setEmulatorFor(c: Console, pkg: String) = sp.edit().putString("emu_${c.key}", pkg).apply()
+    /**
+     * The consoles in the Game menu, in their order there. A new install starts with none (only Add
+     * Console); one updated from a version that showed a set of consoles by default keeps that set.
+     */
+    var consoles: List<Console>
+        get() = sp.getString("consoles", null)?.split('\n')?.mapNotNull { Console.of(it) }?.distinct()
+            ?: if (usedBefore()) Console.DEFAULT else emptyList()
+        set(v) = sp.edit().putString("consoles", v.joinToString("\n") { it.key }).apply()
+    /** The order the player gave [c]'s games, by [Game.id]; games not in it follow by name. */
+    fun gameOrder(c: Console): List<String> = sp.getString("order_${c.key}", "")!!.split('\n').filter { it.isNotEmpty() }
+    fun setGameOrder(c: Console, ids: List<String>) = sp.edit().putString("order_${c.key}", ids.joinToString("\n")).apply()
+    /** Up to three letters shown on [c]'s game boot screen, as the PSP shows "PSP"; none by default. */
+    fun launchWord(c: Console): String = sp.getString("word_${c.key}", "")!!
+    fun setLaunchWord(c: Console, w: String) = sp.edit().putString("word_${c.key}", w).apply()
+    /** The games the player hid from [c]'s list (△ › Hide Game), by [Game.id]. */
+    fun hiddenGames(c: Console): Set<String> = sp.getStringSet("hidden_${c.key}", null)?.toSet() ?: emptySet()
+    fun setHiddenGames(c: Console, ids: Set<String>) = sp.edit().putStringSet("hidden_${c.key}", ids).apply()
+    /** The emulator chosen for one game, overriding its console's; null = the console's. */
+    fun gameEmulator(id: String): String? = sp.getString("emu_game_$id", null)
+    fun setGameEmulator(id: String, key: String?) = sp.edit().putString("emu_game_$id", key).apply()
+    /** The colour picked for the "Custom" theme (RGB). */
+    var customColor: Int
+        get() = sp.getInt("customColor", 0x2F7FD8)
+        set(v) = sp.edit().putInt("customColor", v).apply()
+    /** A picture or GIF of the user's own behind the menu instead of the waves. */
+    var customBackground: Boolean
+        get() = bool("customBackground", false)
+        set(v) = setBool("customBackground", v)
+    /** The user's own SteamGridDB API key, for game artwork; null until they add one. */
+    var sgdbKey: String?
+        get() = sp.getString("sgdbKey", null)?.ifBlank { null }
+        set(v) = sp.edit().putString("sgdbKey", v).apply()
+    /** The player's own ScreenScraper account (they type it in the app); null until they sign in. */
+    var ssUser: String?
+        get() = sp.getString("ssUser", null)?.ifBlank { null }
+        set(v) = sp.edit().putString("ssUser", v).apply()
+    var ssPassword: String?
+        get() = sp.getString("ssPassword", null)
+        set(v) = sp.edit().putString("ssPassword", v).apply()
+    /** Settings › Screen Scraper › What to Download: which kinds of media are fetched for games. */
+    var artIcons: Boolean
+        get() = bool("artIcons", true)
+        set(v) = setBool("artIcons", v)
+    var artBackdrops: Boolean
+        get() = bool("artBackdrops", true)
+        set(v) = setBool("artBackdrops", v)
+    var artMovies: Boolean
+        get() = bool("artMovies", true)
+        set(v) = setBool("artMovies", v)
+    var artMusic: Boolean
+        get() = bool("artMusic", true)
+        set(v) = setBool("artMusic", v)
+    fun wantsArt(kind: String) = when (kind) {
+        DiscLibrary.ICON -> artIcons
+        DiscLibrary.BACKDROP -> artBackdrops
+        DiscLibrary.MOVIE -> artMovies
+        DiscLibrary.MUSIC -> artMusic
+        else -> true
+    }
+    fun screenScraper(): ScreenScraper.Settings? {
+        if (!ScreenScraper.available) return null
+        val user = ssUser ?: return null
+        return ScreenScraper.Settings(ScreenScraper.Login(user, ssPassword.orEmpty()), artMovies, artMusic)
+    }
+    /** The player's own TheGamesDB API key; null until they enter one. */
+    var tgdbKey: String?
+        get() = sp.getString("tgdbKey", null)?.ifBlank { null }
+        set(v) = sp.edit().putString("tgdbKey", v).apply()
+    /** The Client ID and Secret of the player's own Twitch application, for IGDB. */
+    var igdbId: String?
+        get() = sp.getString("igdbId", null)?.ifBlank { null }
+        set(v) = sp.edit().putString("igdbId", v).apply()
+    var igdbSecret: String?
+        get() = sp.getString("igdbSecret", null)?.ifBlank { null }
+        set(v) = sp.edit().putString("igdbSecret", v).apply()
+    /** libretro's free thumbnails, used for pictures nothing else had. */
+    /** Whether PSP games use downloaded HD icons and backdrops instead of their discs' own; off at first. */
+    var pspHdArt: Boolean
+        get() = bool("pspHdArt", false)
+        set(v) = setBool("pspHdArt", v)
+    /** Whether PSP games' small icons and backdrops are enlarged on the phone (Real-ESRGAN); on at first. */
+    var pspUpscale: Boolean
+        get() = bool("pspUpscale", true)
+        set(v) = setBool("pspUpscale", v)
+    var libretroArt: Boolean
+        get() = bool("libretroArt", true)
+        set(v) = setBool("libretroArt", v)
+    /** A folder of the user's own game music, matched to games by name. */
+    var musicFolder: Uri?
+        get() = sp.getString("musicFolder", null)?.let(Uri::parse)
+        set(v) = sp.edit().putString("musicFolder", v?.toString()).apply()
     var saveFolder: Uri?
         get() = sp.getString("saveFolder", null)?.let(Uri::parse)
         set(v) = sp.edit().putString("saveFolder", v?.toString()).apply()
-    /** Milliseconds the screen stays black while PPSSPP loads a game; 0 = off. */
+    /** Milliseconds the screen stays black while an emulator loads a game; 0 = off. */
     var curtainMs: Int
         get() = sp.getInt("curtainMs", 3000)
         set(v) = sp.edit().putInt("curtainMs", v).apply()
@@ -53,16 +162,44 @@ class Prefs(ctx: Context) {
     var apps: List<String>
         get() = sp.getString("apps", "")!!.split('\n').filter { it.isNotEmpty() }
         set(v) = sp.edit().putString("apps", v.joinToString("\n")).apply()
+    /** Packages on the Favorite Apps tab, in the order they were added. */
+    /** Text between the power-on lines; null = never set (an icon pack's boot.txt), "" = none. */
+    var bootMessage: String?
+        get() = sp.getString("bootMessage", null)
+        set(v) = sp.edit().putString("bootMessage", v).apply()
+    /** Vibrant Mode: richer colours for screens that look washed out. */
+    var vibrant: Boolean
+        get() = bool("vibrant", false)
+        set(v) = setBool("vibrant", v)
+    /** 16:9 Screen: the app uses a 16:9 area in the middle of a wider (or taller) screen. */
+    var screen169: Boolean
+        get() = bool("screen169", false)
+        set(v) = setBool("screen169", v)
+    /** Performance Mode: lighter drawing for low-end phones (see MainActivity.applyPerformance). */
+    var perfMode: Boolean
+        get() = bool("perfMode", false)
+        set(v) = setBool("perfMode", v)
+    /** Names the player gave games, by [Game.id]; the files keep theirs. */
+    var gameNames: Map<String, String>
+        get() = try {
+            val o = org.json.JSONObject(sp.getString("gameNames", "{}")!!)
+            o.keys().asSequence().associateWith { o.getString(it) }
+        } catch (e: Exception) { emptyMap() }
+        set(v) = sp.edit().putString("gameNames", org.json.JSONObject(v).toString()).apply()
+    var favApps: List<String>
+        get() = sp.getString("favApps", "")!!.split('\n').filter { it.isNotEmpty() }
+        set(v) = sp.edit().putString("favApps", v.joinToString("\n")).apply()
     /** The first-run note about importing your own assets has been shown. */
     var packOffered: Boolean
         get() = bool("packOffered", false)
         set(v) = setBool("packOffered", v)
+    /**
+     * The waves' colours. A new install starts with the classic PSP blue; one updated from a version
+     * that started with the monthly colours keeps those. Written on first read, so it stays put.
+     */
     var theme: String
-        get() = sp.getString("theme", "original")!!
+        get() = sp.getString("theme", null) ?: (if (usedBefore()) "original" else "Blue").also { theme = it }
         set(v) = sp.edit().putString("theme", v).apply()
-    var emulator: String
-        get() = sp.getString("emulator", "auto")!!
-        set(v) = sp.edit().putString("emulator", v).apply()
     var sfx: Boolean
         get() = bool("sfx", true)
         set(v) = setBool("sfx", v)
@@ -75,6 +212,10 @@ class Prefs(ctx: Context) {
     var bgm: Boolean
         get() = bool("bgm", false)
         set(v) = setBool("bgm", v)
+    /** Saved Data Utility shows at the top of the Game menu (off by default). */
+    var savedDataUtility: Boolean
+        get() = bool("savedDataUtility", false)
+        set(v) = setBool("savedDataUtility", v)
     var bootAnim: Boolean
         get() = bool("bootAnim", true)
         set(v) = setBool("bootAnim", v)
@@ -92,6 +233,10 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
     enum class Id(val file: String) {
         UP("up"), DOWN("down"), OK("up"), CANCEL("down"), NOTICE("notice"), NOTICE_BACK("notice_back"),
         LAUNCH("launch"), BOOT("boot"),
+        /** Sliding between the XMB and the bubble tabs. */
+        SLIDE("slide"),
+        /** The bubble tabs' own cursor and open sounds. */
+        BUBBLE_UP("bubble_up"), BUBBLE_DOWN("bubble_down"), BUBBLE_OPEN("bubble_open"),
     }
 
     private val pool = SoundPool.Builder().setMaxStreams(4).setAudioAttributes(
@@ -128,16 +273,55 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
     fun play(id: Id, force: Boolean = false) {
         if (!prefs.sfx && !force) return
         val sample = ids[id] ?: return
-        if (sample in ready) pool.play(sample, 1f, 1f, 1, 0, 1f) else pending += sample
+        if (sample in ready) {
+            val stream = pool.play(sample, 1f, 1f, 1, 0, 1f)
+            if (id == Id.BOOT) bootStream = stream
+        } else pending += sample
     }
 
-    fun setBgm(on: Boolean) {
+    private var bootStream = 0
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** How long the power-on sound lasts, in milliseconds (a guess if it can't be read). */
+    private fun bootLengthMs(): Long = try {
+        val r = android.media.MediaMetadataRetriever()
+        val file = pack.sound("boot")
+        if (file != null) r.setDataSource(file.path)
+        else ctx.resources.openRawResourceFd(pack.defaultSound("boot") ?: 0).use { fd -> r.setDataSource(fd.fileDescriptor, fd.startOffset, fd.length) }
+        val ms = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        r.release()
+        ms ?: 3000L
+    } catch (e: Exception) { 3000L }
+
+    /**
+     * Starts the background music as the power-on sound ends: the music rises from silence while the
+     * end of the power-on sound fades away under it.
+     */
+    fun bgmAfterBoot() {
+        val fade = 1800L
+        val startAt = (bootLengthMs() - fade / 2).coerceAtLeast(300L)
+        main.postDelayed({
+            setBgm(true, startVolume = 0f)
+            val begun = android.os.SystemClock.uptimeMillis()
+            val step = object : Runnable {
+                override fun run() {
+                    val f = ((android.os.SystemClock.uptimeMillis() - begun) / fade.toFloat()).coerceIn(0f, 1f)
+                    bgmPlayer?.setVolume(BGM_VOLUME * f, BGM_VOLUME * f)
+                    if (bootStream != 0) pool.setVolume(bootStream, 1f - f, 1f - f)
+                    if (f < 1f) main.postDelayed(this, 40) else bootStream = 0
+                }
+            }
+            main.post(step)
+        }, startAt)
+    }
+
+    fun setBgm(on: Boolean, startVolume: Float = BGM_VOLUME) {
         val music = pack.sound("bgm")
         if (on && bgmPlayer == null && music != null) {
             bgmPlayer = MediaPlayer().apply {
                 setDataSource(music.path)
                 isLooping = true
-                setVolume(0.5f, 0.5f)
+                setVolume(startVolume, startVolume)
                 prepare()
                 start()
             }
@@ -156,8 +340,11 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
     fun resumeBgm() = bgmPlayer?.start()
 
     fun release() {
+        main.removeCallbacksAndMessages(null)
         pool.release(); bgmPlayer?.release(); bgmPlayer = null
     }
+
+    private companion object { const val BGM_VOLUME = 0.5f }
 }
 
 /** Wave background palettes: top-left, middle and bottom-right of the diagonal gradient. */
@@ -193,11 +380,29 @@ object Themes {
         Palette("White", 0xB8B6C4, 0xD6DEE8, 0xF4FAFE),
     )
 
-    val choices: List<Pair<String, String>> =
-        listOf("original" to "Original") + fixed.map { it.name to it.name } + months.map { it.name to it.name }
+    /** The colour of the "Custom" theme, set from Theme Settings › Custom Colour. */
+    @Volatile var customBase = 0x2F7FD8
+
+    fun custom(base: Int) = Palette("custom", shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f))
+
+    val choices: List<Pair<String, String>> get() =
+        listOf("original" to "Original") + fixed.map { it.name to it.name } + months.map { it.name to it.name } + ("custom" to "Custom Colour")
+
+    /** [p] with its colours made richer (more saturated, a touch deeper), for Vibrant Mode. */
+    fun vivid(p: Palette): Palette {
+        fun boost(c: Int): Int {
+            val hsv = FloatArray(3)
+            android.graphics.Color.colorToHSV(c or 0xFF000000.toInt(), hsv)
+            hsv[1] = (hsv[1] * 1.55f + 0.06f).coerceAtMost(1f)
+            hsv[2] = (hsv[2] * 0.94f).coerceAtMost(1f)
+            return android.graphics.Color.HSVToColor(hsv) and 0xFFFFFF
+        }
+        return Palette(p.name, boost(p.c0), boost(p.c1), boost(p.c2))
+    }
 
     fun current(key: String): Palette {
         if (key == "original") return months[Calendar.getInstance().get(Calendar.MONTH)]
+        if (key == "custom") return custom(customBase)
         return (fixed + months).firstOrNull { it.name == key } ?: months[Calendar.getInstance().get(Calendar.MONTH)]
     }
 
@@ -207,7 +412,7 @@ object Themes {
     fun label(key: String) = choices.firstOrNull { it.first == key }?.second ?: "Original"
 }
 
-/** Finds and launches PPSSPP. */
+/** Starts PSP games in PPSSPP, one of the PSP's emulators (see [Emulators]). */
 object Ppsspp {
     const val FREE = "org.ppsspp.ppsspp"
     const val GOLD = "org.ppsspp.ppssppgold"
@@ -220,20 +425,6 @@ object Ppsspp {
             true
         } catch (e: PackageManager.NameNotFoundException) {
             false
-        }
-    }
-
-    fun version(ctx: Context, pkg: String): String? = try {
-        @Suppress("DEPRECATION") ctx.packageManager.getPackageInfo(pkg, 0).versionName
-    } catch (e: Exception) { null }
-
-    /** The package to launch, honoring the user's choice when both editions are installed. */
-    fun pick(ctx: Context, choice: String): String? {
-        val all = installed(ctx)
-        return when (choice) {
-            "free" -> all.firstOrNull { it == FREE } ?: all.firstOrNull()
-            "gold" -> all.firstOrNull { it == GOLD } ?: all.firstOrNull()
-            else -> all.firstOrNull()
         }
     }
 
@@ -270,14 +461,4 @@ object Ppsspp {
         }
     }
 
-    fun openStore(ctx: Context) {
-        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$FREE")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            ctx.startActivity(market)
-        } catch (e: ActivityNotFoundException) {
-            ctx.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.ppsspp.org/download/")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
 }

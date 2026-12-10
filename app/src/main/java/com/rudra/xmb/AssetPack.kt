@@ -15,11 +15,25 @@ import java.io.File
 
 /**
  * The XMB's font, icons, sounds and branding text. The app ships its own original defaults (Material
- * Symbols icons, the M PLUS 1p font and synthesized sounds); a user can import their own copies from
- * a folder once, which are copied into private storage and take precedence piece by piece.
+ * Symbols icons, the M PLUS 1p font and synthesized sounds). An icon pack (icons, and a font if the
+ * folder has one) can be loaded from a folder; it is copied into private storage. Each sound can be
+ * replaced on its own with a local file (see [setSound]).
  */
 class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
     private val dir = File(ctx.filesDir, "pack")
+    private val soundDir = File(ctx.filesDir, "sounds")
+
+    init {
+        // Sounds imported with an older pack become custom sounds, which are set one by one now.
+        val old = File(dir, "sfx")
+        if (old.isDirectory) {
+            if (enabled) old.listFiles()?.forEach { f ->
+                val name = f.name.substringBeforeLast('.')
+                if (customSound(name) == null) { soundDir.mkdirs(); f.renameTo(File(soundDir, f.name)) }
+            }
+            old.deleteRecursively()
+        }
+    }
 
     val installed: Boolean get() = File(dir, MARKER).isFile
 
@@ -33,8 +47,24 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
     fun icon(name: String): Bitmap =
         imported("icons/$name.png")?.let { BitmapFactory.decodeFile(it.path) } ?: defaultIcon(name)
 
-    /** The imported sound file, if any; otherwise see [defaultSound]. */
-    fun sound(name: String): File? = AUDIO.firstNotNullOfOrNull { imported("sfx/$name.$it") }
+    /** The custom sound file, if any; otherwise see [defaultSound]. */
+    fun sound(name: String): File? = customSound(name)
+
+    fun customSound(name: String): File? = AUDIO.firstNotNullOfOrNull { File(soundDir, "$name.$it").takeIf { f -> f.isFile } }
+
+    /** Stores [input] as the sound [name]; [fileName] gives its type. False when it isn't a sound type. */
+    fun setSound(name: String, fileName: String, input: java.io.InputStream): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase().let { if (it == "oga" || it == "opus") "ogg" else it }
+        if (ext !in AUDIO) return false
+        soundDir.mkdirs()
+        val tmp = File(soundDir, "$name.tmp")
+        tmp.outputStream().use { input.copyTo(it) }
+        if (tmp.length() == 0L) { tmp.delete(); return false }
+        removeSound(name)
+        return tmp.renameTo(File(soundDir, "$name.$ext"))
+    }
+
+    fun removeSound(name: String) = AUDIO.forEach { File(soundDir, "$name.$it").delete() }
 
     /** The built-in sound's raw resource, for names that have one (all but background music). */
     fun defaultSound(name: String): Int? = DEFAULT_SOUNDS[name]
@@ -42,21 +72,15 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
     /** Optional text: "boot" is shown between the lines at power-on, "gameboot" under the game boot logo. */
     fun text(name: String): String? = imported("$name.txt")?.readText()?.trim()?.ifEmpty { null }
 
-    /** "Font, 23 icons, 9 sounds", or "Built-in" when nothing is imported. */
+    /** "23 icons and a font", or "Built-in" when nothing is loaded. */
     fun summary(): String {
         if (!installed) return "Built-in"
         val icons = File(dir, "icons").list()?.size ?: 0
-        val sounds = File(dir, "sfx").list()?.size ?: 0
-        val parts = listOfNotNull(
-            if (File(dir, FONT).isFile) "Font" else null,
-            "$icons icons",
-            "$sounds sounds",
-        )
-        return parts.joinToString(", ")
+        return "$icons icons" + if (File(dir, FONT).isFile) " and a font" else ""
     }
 
-    class Result(val font: Boolean, val icons: Int, val sounds: Int, val texts: Int) {
-        val empty get() = !font && icons == 0 && sounds == 0 && texts == 0
+    class Result(val font: Boolean, val icons: Int, val texts: Int) {
+        val empty get() = icons == 0
     }
 
     /**
@@ -67,7 +91,6 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
         val staging = File(ctx.filesDir, "pack.new").apply { deleteRecursively(); mkdirs() }
         var font: Doc? = null
         val icons = HashMap<String, Doc>()
-        val sounds = HashMap<String, Doc>()
         val texts = HashMap<String, Doc>()
         walk(tree, DocumentsContract.getTreeDocumentId(tree), 0) { doc ->
             val lower = doc.name.lowercase()
@@ -78,7 +101,6 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
                     // Prefer the XMB's own NewRodin when several fonts are present.
                     if (font == null || ("rodin" in base && "rodin" !in font!!.name.lowercase())) font = doc
                 ext == "png" && base in ICONS -> icons[ICON_SWAPS[base] ?: base] = doc
-                ext in AUDIO && base in SOUNDS -> sounds.putIfAbsent(base, doc)
                 ext == "txt" && base in TEXTS -> texts[base] = doc
             }
         }
@@ -90,9 +112,8 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
         }
         font?.let { copy(it, File(staging, FONT)) }
         icons.forEach { (name, doc) -> copy(doc, File(staging, "icons/$name.png")) }
-        sounds.forEach { (name, doc) -> copy(doc, File(staging, "sfx/$name.${doc.name.substringAfterLast('.').lowercase()}")) }
         texts.forEach { (name, doc) -> copy(doc, File(staging, "$name.txt")) }
-        val result = Result(font != null, icons.size, sounds.size, texts.size)
+        val result = Result(font != null, icons.size, texts.size)
         if (result.empty) {
             staging.deleteRecursively()
             return result
@@ -125,6 +146,48 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
      * The built-in icon for [name]: a white Material Symbol over a soft drop shadow, like the XMB's
      * own icons; a plain outlined square for anything without one.
      */
+    /** A console's icon in the Game menu: its own where the app has one, otherwise a line drawing of its hardware. */
+    fun consoleIcon(c: Console): Bitmap = when (c) {
+        // The PSP keeps the app's own drawing, also with an icon pack.
+        Console.PSP -> defaultIcon("psp")
+        Console.PS1, Console.PS2 -> icon(c.key)
+        Console.ANDROID -> icon("android_apps")
+        else -> imported("icons/${c.key}.png")?.let { BitmapFactory.decodeFile(it.path) } ?: shadowed { cv, n -> ConsoleArt(cv, n).device(c) }
+    }
+
+    /** The icon a console's games show until they have their own. */
+    fun consoleGameIcon(c: Console): Bitmap = when (c) {
+        Console.PSP, Console.PS1, Console.PS2 -> icon("${c.key}_game")
+        Console.ANDROID -> icon("android_apps")
+        else -> imported("icons/${c.key}_game.png")?.let { BitmapFactory.decodeFile(it.path) } ?: shadowed { cv, n -> ConsoleArt(cv, n).media(c) }
+    }
+
+    /** The "+" at the end of the Game menu. */
+    fun addIcon(): Bitmap = imported("icons/add.png")?.let { BitmapFactory.decodeFile(it.path) } ?: shadowed { c, n ->
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 7f }
+        c.drawCircle(n / 2f, n / 2f, n * 0.36f, p)
+        p.strokeWidth = 9f
+        p.strokeCap = Paint.Cap.ROUND
+        c.drawLine(n / 2f, n * 0.32f, n / 2f, n * 0.68f, p)
+        c.drawLine(n * 0.32f, n / 2f, n * 0.68f, n / 2f, p)
+    }
+    /** Draws a 128px white shape with [draw], over the same soft shadow the built-in icons have. */
+    private fun shadowed(draw: (Canvas, Int) -> Unit): Bitmap {
+        val n = 128
+        val shape = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        draw(Canvas(shape), n)
+        val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        val blur = Paint().apply {
+            alpha = 110
+            maskFilter = android.graphics.BlurMaskFilter(5f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+        }
+        c.drawBitmap(shape.extractAlpha(), 0f, 4f, blur)
+        c.drawBitmap(shape, 0f, 0f, null)
+        shape.recycle()
+        return b
+    }
+
     private fun defaultIcon(name: String): Bitmap {
         val size = 128
         val b = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -162,7 +225,7 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
         val ICONS = setOf(
             "browser", "cat_game", "cat_music", "cat_network", "cat_photo", "cat_settings", "cat_video",
             "date_time", "folder_music", "folder_photo", "game_sharing", "home", "memstick", "memstick_fill",
-            "network_update", "psp", "remote_play", "rss", "sound", "system_settings", "theme",
+            "network_update", "psp", "ps1", "ps2", "psp_game", "ps1_game", "ps2_game", "remote_play", "rss", "sound", "system_settings", "theme",
             "theme_wallpaper", "umd", "android_apps",
         )
 
@@ -172,8 +235,13 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
          */
         private val ICON_SWAPS = mapOf("cat_settings" to "system_settings", "system_settings" to "cat_settings")
 
-        /** Sound file names: cursor (also confirm and back), option menus, game boot, power-on and background music. */
-        val SOUNDS = setOf("up", "down", "notice", "notice_back", "launch", "boot", "bgm")
+        /** The sounds that can be replaced, with their names in Settings. */
+        val SOUND_NAMES = listOf(
+            "up" to "Cursor and Confirm", "down" to "Cursor Back and Cancel", "notice" to "Options Open",
+            "notice_back" to "Options Close", "launch" to "Game Boot", "boot" to "Power-On", "bgm" to "Background Music",
+            "bubble_up" to "Bubble Cursor", "bubble_down" to "Bubble Cursor Back", "bubble_open" to "Bubble Open",
+            "slide" to "Tab Slide",
+        )
 
         private val TEXTS = setOf("boot", "gameboot")
 
@@ -186,6 +254,9 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
             "game_sharing" to R.drawable.xmb_game_sharing, "home" to R.drawable.xmb_home,
             "memstick" to R.drawable.xmb_memstick, "memstick_fill" to R.drawable.xmb_memstick_fill,
             "network_update" to R.drawable.xmb_network_update, "psp" to R.drawable.xmb_psp,
+            "ps1" to R.drawable.xmb_ps1, "ps2" to R.drawable.xmb_ps2,
+            // Console and disc icons from libretro's retroarch-assets (XMB Monochrome), CC BY 4.0.
+            "psp_game" to R.drawable.xmb_psp_game, "ps1_game" to R.drawable.xmb_ps1_game, "ps2_game" to R.drawable.xmb_ps2_game,
             "android_apps" to R.drawable.xmb_android_apps,
             "remote_play" to R.drawable.xmb_remote_play, "rss" to R.drawable.xmb_rss,
             "sound" to R.drawable.xmb_sound, "system_settings" to R.drawable.xmb_system_settings,
@@ -196,6 +267,7 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
         private val DEFAULT_SOUNDS = mapOf(
             "up" to R.raw.xmb_up, "down" to R.raw.xmb_down, "notice" to R.raw.xmb_notice,
             "notice_back" to R.raw.xmb_notice_back, "boot" to R.raw.xmb_boot, "launch" to R.raw.xmb_launch,
+            "slide" to R.raw.xmb_notice, "bubble_up" to R.raw.xmb_up, "bubble_down" to R.raw.xmb_down, "bubble_open" to R.raw.xmb_up,
         )
     }
 }

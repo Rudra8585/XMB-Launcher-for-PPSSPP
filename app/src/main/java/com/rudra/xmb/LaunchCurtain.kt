@@ -19,12 +19,20 @@ class LaunchCurtain(private val ctx: Context) {
     private val wm = ctx.getSystemService(WindowManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private var view: View? = null
+    private var viaService = false
 
     val allowed: Boolean get() = Settings.canDrawOverlays(ctx)
 
     /** Covers the screen now, until [release] (or [MAX_MS] at the most). */
     fun show() {
         hide()
+        // With the boot screen service on, its window goes above the status bar as well.
+        BootCover.blackWindow()?.let { v ->
+            view = v
+            viaService = true
+            handler.postDelayed({ fade() }, MAX_MS)
+            return
+        }
         if (!allowed) return
         val v = View(ctx).apply { setBackgroundColor(Color.BLACK) }
         val lp = WindowManager.LayoutParams(
@@ -63,8 +71,9 @@ class LaunchCurtain(private val ctx: Context) {
 
     fun hide() {
         handler.removeCallbacksAndMessages(null)
-        view?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+        view?.let { if (viaService) BootCover.removeWindow(it) else try { wm.removeView(it) } catch (e: Exception) {} }
         view = null
+        viaService = false
     }
 
     companion object {

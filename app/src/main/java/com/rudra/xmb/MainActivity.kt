@@ -22,21 +22,27 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
+import com.rudra.xmb.media.ClipPlayer
 import com.rudra.xmb.media.PmfPlayer
 import com.rudra.xmb.media.Snd0Player
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
-class MainActivity : Activity(), XmbHost {
+class MainActivity : Activity(), XmbHost, BubbleHost {
     private lateinit var prefs: Prefs
     private lateinit var pack: AssetPack
     private lateinit var sfx: Sfx
     private lateinit var library: GameLibrary
     private lateinit var saveLibrary: SaveLibrary
     private lateinit var androidApps: AndroidApps
-    private lateinit var root: FrameLayout
+    private lateinit var root: AspectFrame
     private lateinit var waves: WaveView
     private lateinit var xmb: XmbView
     private lateinit var video: TextureView
+    /** Plays an animated picture (SteamGridDB's animated grids are often WebP or APNG) as the movie. */
+    private lateinit var animIcon: android.widget.ImageView
+    /** Behind a movie narrower or shorter than the icon: the movie itself, blurred, filling the rest. */
+    private lateinit var movieBack: android.widget.ImageView
     private lateinit var font: Typeface
     private var intro: IntroView? = null
     private var launching = false
@@ -45,6 +51,30 @@ class MainActivity : Activity(), XmbHost {
     private val loader = Executors.newSingleThreadExecutor()
     private val snd0 = Snd0Player()
     private val icon1 = PmfPlayer()
+    private val clip = ClipPlayer() // music and movies of games that don't carry PSP ones
+    private val discLibraries = HashMap<Console, DiscLibrary>()
+
+    /** The library for a console other than the PSP, made (and told how to report changes) on first use. */
+    private fun discLib(c: Console): DiscLibrary = discLibraries.getOrPut(c) {
+        DiscLibrary(this, c, { prefs.sgdbKey }, { prefs.musicFolder }, if (c == Console.ANDROID) ({ prefs.apps }) else null,
+            { prefs.screenScraper() }, { artSources() }, { prefs.libretroArt }, { prefs.wantsArt(it) }).also { l ->
+            l.listener = { xmb.forgetIcons("${c.key}/"); xmb.refresh() }
+        }
+    }
+    /**
+     * PSP games are listed by [GameLibrary]; this does their Game Media and art downloads only (it is
+     * never scanned).
+     */
+    private val pspMedia: DiscLibrary by lazy {
+        DiscLibrary(this, Console.PSP, { prefs.sgdbKey }, { null }, null,
+            { prefs.screenScraper() }, { artSources() }, { prefs.libretroArt }, { prefs.wantsArt(it) }).also { l ->
+            l.listener = { xmb.clearIconCache(); xmb.refresh() }
+        }
+    }
+
+    /** The library that keeps [c]'s games' media: [pspMedia] for the PSP. */
+    private fun mediaLib(c: Console): DiscLibrary? = if (c == Console.PSP) pspMedia else discLibraries[c]
+
     private var videoSurface: Surface? = null
     private var iconRect: RectF? = null
     private var videoPlaying = false
@@ -57,9 +87,6 @@ class MainActivity : Activity(), XmbHost {
         newBoot = isNewBoot()
         val restored = if (newBoot) null else savedInstanceState
         super.onCreate(restored)
-        // Show straight away at power-on instead of after the (empty) lock screen.
-        if (Build.VERSION.SDK_INT >= 27) setShowWhenLocked(true)
-        else @Suppress("DEPRECATION") window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
         noteHomeLaunch(intent)
         start(restored)
     }
@@ -106,17 +133,24 @@ class MainActivity : Activity(), XmbHost {
     private fun start(savedInstanceState: Bundle?) {
         started = true
         prefs = Prefs(this)
+        Themes.customBase = prefs.customColor
         if (newBoot) prefs.ppssppOpen = false // nothing survives a restart of the device
         pack = AssetPack(this, prefs.useImported)
         sfx = Sfx(this, pack, prefs)
         font = pack.font()
-        library = GameLibrary(this)
+        library = GameLibrary(this, { pspMedia.mediaDir(it) }, { prefs.pspHdArt }, { prefs.pspUpscale })
+        library.onArt = { xmb.clearIconCache(); xmb.refresh() }
+        library.onUpscale = { upscaleChanged(it) }
+        library.onReady = { if (prefs.pspHdArt) pspMedia.complete(it) }
         saveLibrary = SaveLibrary(this)
         androidApps = AndroidApps(this)
 
-        root = FrameLayout(this)
+        root = AspectFrame(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            force169 = prefs.screen169
+        }
         waves = WaveView(this).apply {
-            setPalette(Themes.current(prefs.theme))
+            setPalette(palette())
             setAnimated(true)
         }
         xmb = XmbView(this, this, font).apply { clock24 = prefs.clock24 }
@@ -138,18 +172,47 @@ class MainActivity : Activity(), XmbHost {
         }
         val match = ViewGroup.LayoutParams.MATCH_PARENT
         root.addView(waves, FrameLayout.LayoutParams(match, match))
+        background = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        root.addView(background, FrameLayout.LayoutParams(match, match))
         root.addView(xmb, FrameLayout.LayoutParams(match, match))
+        movieBack = android.widget.ImageView(this).apply {
+            alpha = 0f
+            scaleType = android.widget.ImageView.ScaleType.FIT_XY
+        }
+        root.addView(movieBack, FrameLayout.LayoutParams(144, 80))
         root.addView(video, FrameLayout.LayoutParams(144, 80))
+        animIcon = android.widget.ImageView(this).apply {
+            alpha = 0f
+            // The whole picture, never cropped: placed in the icon at its own shape, over [movieBack].
+            scaleType = android.widget.ImageView.ScaleType.FIT_XY
+        }
+        root.addView(animIcon, FrameLayout.LayoutParams(144, 80))
+        // The bubble tabs, to the right of the XMB: R1 / L1 or a two-finger swipe slide between them.
+        favView = BubbleView(this, this, font, "Favorite Apps").apply {
+            emptyText = "Press △ on an app in All Apps to add it here."
+            visibility = View.GONE
+        }
+        allView = BubbleView(this, this, font, "All Apps").apply { emptyText = "Please wait..."; visibility = View.GONE }
+        root.addView(favView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(allView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
         goFullscreen() // needs the decor view, so only after setContentView
+        GameNames.names = prefs.gameNames
+        applyPerformance()
+        applyVibrant()
 
         val reopened = intent.getBooleanExtra(Restarter.EXTRA_REOPENED, false)
         xmb.setCategories(buildMenu(), start = if (reopened) 0 else 4)
         library.listener = { xmb.refresh(); refreshFreeSpace() }
         library.scan(prefs.gameFolders)
+        for (c in prefs.consoles) if (c != Console.PSP) discLib(c).scan(prefs.folders(c))
         saveLibrary.listener = { xmb.refresh() }
         saveLibrary.scan(prefs.saveFolder)
-        sfx.setBgm(prefs.bgm)
+        // The bubble tabs' icons take a few seconds to draw: ready them in the background, before R1.
+        handler.postDelayed({ loadBubbles() }, BUBBLES_AFTER_START_MS)
 
         val debugIntro = if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             intent.getStringExtra("debugIntro") // e.g. "boot@2.0" or "game@1.9"
@@ -162,8 +225,18 @@ class MainActivity : Activity(), XmbHost {
             xmb.setChrome(0f, 0f, instant = true)
             if (mode == IntroView.Mode.BOOT) waves.freezeBoot(at)
         } else if (prefs.bootAnim && !reopened && (newBoot || (savedInstanceState == null && !launchedAsHome && !isHomeApp()))) {
-            playBoot()
+            // While the device is locked the menu stays hidden behind the lock screen, so the power-on
+            // sequence waits for the unlock instead of playing where nobody can see it.
+            if (deviceLocked()) {
+                bootWaiting = true
+                xmb.setChrome(0f, 0f, instant = true)
+                // Android says when the user has unlocked; the checks on resume can come a moment too early.
+                try { registerReceiver(unlocked, android.content.IntentFilter(Intent.ACTION_USER_PRESENT)) } catch (e: Exception) {}
+            }
+            else playBoot() // the background music follows the power-on sound
         } else {
+            sfx.setBgm(prefs.bgm)
+            applyBackground()
             checkEmulator()
         }
         xmb.requestFocus()
@@ -171,22 +244,50 @@ class MainActivity : Activity(), XmbHost {
 
     private val bootToken = Any()
 
+    /** The power-on sequence is waiting for the device to be unlocked. */
+    private var bootWaiting = false
+
+    private fun deviceLocked(): Boolean =
+        (getSystemService(KEYGUARD_SERVICE) as? android.app.KeyguardManager)?.isKeyguardLocked == true
+
+    private val unlocked = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: Intent) {
+            handler.postDelayed({ bootAfterUnlock() }, 150)
+        }
+    }
+
+    /** Plays the power-on sequence that waited for the unlock, once the menu can be seen. */
+    private fun bootAfterUnlock() {
+        if (!bootWaiting || deviceLocked()) return
+        bootWaiting = false
+        try { unregisterReceiver(unlocked) } catch (e: Exception) {}
+        playBoot()
+    }
+
     /** The power-on sequence. As on the PSP: the waves come first, then the clock, then the menu. */
     private fun playBoot() {
         handler.removeCallbacksAndMessages(bootToken)
         bootLocked = true
         xmb.setChrome(0f, 0f, instant = true)
-        waves.startBoot()
-        showIntro(IntroView.Mode.BOOT, onCue = { sfx.play(Sfx.Id.BOOT, force = true) }) {
-            removeIntro()
-            val now = SystemClock.uptimeMillis()
-            handler.postAtTime({ xmb.setChrome(0f, 1f, speed = 5f) }, bootToken, now + CLOCK_AFTER_BOOT_MS)
-            handler.postAtTime({
-                xmb.setChrome(1f, 1f, speed = 5f)
-                bootLocked = false // input comes back the moment the menu appears
-                checkEmulator()
-            }, bootToken, now + MENU_AFTER_BOOT_MS)
-        }
+        // A moment of plain black first, so the sequence starts from black once the screen is really up
+        // (at power-on, after the boot screen has gone) rather than part-way through.
+        waves.startBoot(BOOT_HOLD_MS / 1000f)
+        handler.postAtTime({
+            showIntro(IntroView.Mode.BOOT, onCue = {
+                sfx.play(Sfx.Id.BOOT, force = true)
+                if (prefs.bgm) sfx.bgmAfterBoot()
+            }) {
+                removeIntro()
+                val now = SystemClock.uptimeMillis()
+                handler.postAtTime({ xmb.setChrome(0f, 1f, speed = 5f) }, bootToken, now + CLOCK_AFTER_BOOT_MS)
+                handler.postAtTime({
+                    xmb.setChrome(1f, 1f, speed = 5f)
+                    applyBackground(fade = true) // a picture of the player's own comes in with the menu
+                    bootLocked = false // input comes back the moment the menu appears
+                    checkEmulator()
+                }, bootToken, now + MENU_AFTER_BOOT_MS)
+            }
+        }, bootToken, SystemClock.uptimeMillis() + BOOT_HOLD_MS)
     }
 
 
@@ -195,8 +296,12 @@ class MainActivity : Activity(), XmbHost {
         resumedNow = true
         goFullscreen()
         if (!started) return
-        BootCover.dismiss()
+        bootAfterUnlock()
+        // Behind a lock screen (a swipe lock lets the menu start there) it isn't seen yet: the boot
+        // cover stays ready to cover the moment of the unlock.
+        if (!deviceLocked()) BootCover.dismiss()
         BootCover.setWanted(this, isHomeApp())
+        if (tab > 0) loadBubbles()
         if (launching && SystemClock.uptimeMillis() - launchedAt < LAUNCH_SETTLE_MS) {
             // PPSSPP often hands back here for a moment while it restarts itself for the new game.
             // Stay black; only if it stays that way (PPSSPP failed or was closed) is this a real return.
@@ -207,10 +312,12 @@ class MainActivity : Activity(), XmbHost {
     }
 
     private var launchedAt = 0L
+    /** Extra black for an emulator that only gets the game a moment after it opens. */
+    private var launchExtraMs = 0L
 
     /** Back from PPSSPP (or the launch didn't happen): lift the black and bring the menu back. */
     private val endLaunch = Runnable {
-        waves.onResume()
+        if (!backgroundShown) waves.onResume()
         sfx.resumeBgm()
         curtain.hide()
         if (launching) {
@@ -241,11 +348,12 @@ class MainActivity : Activity(), XmbHost {
         super.onStop()
         // PPSSPP is on screen: its loading screen stays covered for the chosen time from now. If it
         // restarts itself this happens again, and the time counts from the last one.
-        if (started && launching) curtain.release(prefs.curtainMs.toLong())
+        if (started && launching) curtain.release(prefs.curtainMs + launchExtraMs)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        if (bootWaiting) try { unregisterReceiver(unlocked) } catch (e: Exception) {}
         if (!started) return
         stopPreview()
         sfx.release()
@@ -253,11 +361,128 @@ class MainActivity : Activity(), XmbHost {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) goFullscreen()
+        if (hasFocus) {
+            goFullscreen()
+            if (started) bootAfterUnlock()
+            if (!deviceLocked()) BootCover.dismiss()
+        }
     }
 
     /** True from power-on until the menu appears. */
     private var bootLocked = false
+
+    // ------------------------------------------------------------ tabs: XMB, Favorite Apps, All Apps
+
+    private lateinit var favView: BubbleView
+    private lateinit var allView: BubbleView
+    private var tab = 0
+    private var tabPos = 0f // shown position, sliding towards [tab]
+    private var tabAnim: android.animation.ValueAnimator? = null
+
+    private fun tabView(i: Int): BubbleView? = when (i) { 1 -> favView; 2 -> allView; else -> null }
+
+    /** Slides the XMB and the bubble tabs sideways; the waves behind them stay put. */
+    private fun setTab(n: Int) {
+        val to = n.coerceIn(0, 2)
+        if (to == tab) return
+        val from = tab
+        tab = to
+        if (from == 0) { handler.removeCallbacksAndMessages(hoverToken); stopPreview(); xmb.showPics(null, null) }
+        sfx.play(Sfx.Id.SLIDE)
+        if (to > 0) loadBubbles()
+        tabAnim?.cancel()
+        tabAnim = android.animation.ValueAnimator.ofFloat(tabPos, to.toFloat()).apply {
+            duration = 380
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener { placeTabs(it.animatedValue as Float) }
+            start()
+        }
+        if (to == 0) hoverGame?.let { startHover(it) }
+        // The bubbles shake as their tab slides past, like soft buttons on a moving tray.
+        val direction = if (to > from) 1 else -1
+        favView.kick(direction)
+        allView.kick(direction)
+    }
+
+    /**
+     * Performance Mode keeps every effect but draws it more cheaply: the waves on a smaller surface,
+     * a little less often, and the menus' slow idle motion at a lower frame rate.
+     */
+    /** The theme's colours, richer in Vibrant Mode. */
+    private fun palette(): Themes.Palette = Themes.current(prefs.theme).let { if (prefs.vibrant) Themes.vivid(it) else it }
+
+    private fun applyVibrant() {
+        waves.setPalette(palette())
+        favView.vibrant = prefs.vibrant
+        allView.vibrant = prefs.vibrant
+    }
+
+    private fun applyPerformance() {
+        val on = prefs.perfMode
+        waves.lowPower = on
+        xmb.lowPower = on
+        favView.lowPower = on
+        allView.lowPower = on
+    }
+
+    private fun placeTabs(pos: Float) {
+        tabPos = pos
+        val w = (root.width - root.paddingLeft - root.paddingRight).toFloat()
+        for ((i, v) in listOf<View>(xmb, favView, allView).withIndex()) {
+            v.translationX = (i - pos) * w
+            val visible = abs(i - pos) < 0.999f
+            v.visibility = if (visible) View.VISIBLE else View.GONE
+        }
+        tabView(tab)?.requestFocus() ?: xmb.requestFocus()
+    }
+
+    /** All installed apps and the favorites, as bubbles. */
+    private fun loadBubbles() {
+        loader.execute {
+            val all = androidApps.installed()
+            val favs = androidApps.of(prefs.favApps)
+            runOnUiThread {
+                allView.apps = all
+                allView.emptyText = "No apps found."
+                favView.apps = favs
+            }
+        }
+    }
+
+    override fun launchApp(app: AndroidApp) {
+        if (!androidApps.launch(app.pkg)) {
+            android.widget.Toast.makeText(this, "${app.label} could not be opened.", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** △ on a bubble: favorites, Android Games, and the app's Android settings. */
+    override fun bubbleOptions(app: AndroidApp): List<XOption> {
+        val fav = app.pkg in prefs.favApps
+        val game = app.pkg in prefs.apps
+        return listOf(
+            XOption(if (fav) "Remove from Favorite Apps" else "Add to Favorite Apps") {
+                prefs.favApps = if (fav) prefs.favApps - app.pkg else prefs.favApps + app.pkg
+                loadBubbles()
+            },
+            XOption(if (game) "Remove from Android Games" else "Add to Android Games") {
+                prefs.apps = if (game) prefs.apps - app.pkg else prefs.apps + app.pkg
+                lib(Console.ANDROID).scan(emptyList())
+            },
+            XOption("App Info") {
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.pkg}")))
+                } catch (e: Exception) {}
+            },
+        )
+    }
+
+    override fun leaveBubbles() = setTab(0)
+
+    override fun drawStatusBar(c: android.graphics.Canvas) = xmb.drawStatusBar(c)
+
+    private var swipeX = 0f
+    private var swiping = false // a two-finger swipe is under way: the views don't see it
+    private var swiped = false
 
     /**
      * No input while an intro plays or the menu is still appearing after power-on; the sequences
@@ -265,11 +490,59 @@ class MainActivity : Activity(), XmbHost {
      */
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (!started || intro != null || bootLocked) return true
+        val code = event.keyCode
+        if (code == android.view.KeyEvent.KEYCODE_BUTTON_R1 || code == android.view.KeyEvent.KEYCODE_BUTTON_L1) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !xmb.hasDialog) {
+                setTab(tab + if (code == android.view.KeyEvent.KEYCODE_BUTTON_R1) 1 else -1)
+            }
+            return true
+        }
+        if (tab > 0 && (code == android.view.KeyEvent.KEYCODE_BUTTON_SELECT || code == android.view.KeyEvent.KEYCODE_BUTTON_THUMBR)) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                sfx.play(Sfx.Id.OK)
+                if (code == android.view.KeyEvent.KEYCODE_BUTTON_SELECT) openAndroidSettings()
+                else {
+                    // Choosing a home app the first time happens in the XMB's own menu.
+                    if (prefs.otherHome?.takeIf { c -> homeApps().any { it.first == c } } == null) setTab(0)
+                    openOtherHome()
+                }
+            }
+            return true
+        }
+        tabView(tab)?.let { v -> return v.onKey(code, event) || super.dispatchKeyEvent(event) }
         return super.dispatchKeyEvent(event)
     }
 
+    private fun panelOpen() = if (tab == 0) xmb.hasPopup else tabView(tab)?.optionsOpen == true
+
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
         if (!started || intro != null || bootLocked) return true
+        // Two fingers swiped sideways change tabs, like R1 / L1.
+        when (event.actionMasked) {
+            android.view.MotionEvent.ACTION_POINTER_DOWN -> if (event.pointerCount == 2 && !panelOpen()) {
+                swipeX = (event.getX(0) + event.getX(1)) / 2
+                swiping = true
+                swiped = false
+                // The one-finger gesture that began is cancelled in the views.
+                val cancel = android.view.MotionEvent.obtain(event).apply { action = android.view.MotionEvent.ACTION_CANCEL }
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
+                return true
+            }
+            android.view.MotionEvent.ACTION_MOVE -> if (swiping && event.pointerCount >= 2) {
+                val dx = (event.getX(0) + event.getX(1)) / 2 - swipeX
+                if (!swiped && abs(dx) > root.width * 0.12f) {
+                    swiped = true
+                    setTab(tab + if (dx < 0) 1 else -1)
+                }
+                return true
+            }
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (swiping) {
+                swiping = false
+                return true
+            }
+        }
+        if (swiping) return true
         return super.dispatchTouchEvent(event)
     }
 
@@ -304,8 +577,8 @@ class MainActivity : Activity(), XmbHost {
 
     private val onOff = listOf("on" to "On", "off" to "Off")
 
-    private fun toggle(title: String, icon: Bitmap, get: () -> Boolean, set: (Boolean) -> Unit) = XItem(
-        title = title, icon = icon,
+    private fun toggle(title: String, icon: Bitmap, get: () -> Boolean, set: (Boolean) -> Unit, info: String? = null) = XItem(
+        title = title, icon = icon, subtitle = info?.let { s -> { s } },
         value = { if (get()) "On" else "Off" },
         choices = { onOff }, current = { if (get()) "on" else "off" },
         onChoose = { set(it == "on") },
@@ -313,57 +586,250 @@ class MainActivity : Activity(), XmbHost {
 
     private fun level(vararg items: XItem) = XLevel(items = { items.toList() }, emptyText = { "" })
 
-    private var gameItems: List<XItem> = emptyList()
-    private var gameItemsFor: List<Game>? = null
+    private fun lib(c: Console): Library = if (c == Console.PSP) library else discLib(c)
+
+    private val gameItemCache = HashMap<Console, Pair<List<Game>, List<XItem>>>()
+
+    /** [games] in the order the player gave them (△ › Reorder); games never moved keep their place by name, after them. */
+    private fun ordered(c: Console, games: List<Game>): List<Game> {
+        val order = prefs.gameOrder(c)
+        if (order.isEmpty()) return games
+        val at = HashMap<String, Int>().apply { order.forEachIndexed { i, id -> put(id, i) } }
+        return games.sortedBy { at[it.id] ?: Int.MAX_VALUE }
+    }
+
+    /** △ › Reorder on a game: lift it and carry it to its new place in the list. */
+    private fun reorderGame(game: Game) {
+        val c = game.console
+        xmb.startReorder(canMove = { it.game != null }) { list ->
+            // Hidden games keep their places after the shown ones.
+            val hidden = prefs.hiddenGames(c)
+            prefs.setGameOrder(c, list.mapNotNull { it.game?.id } + prefs.gameOrder(c).filter { it in hidden })
+            gameItemCache.remove(c)
+            xmb.refresh()
+        }
+    }
+
+    /** A console's games, as the PSP lists them. */
+    private fun gameListFor(c: Console, icon: Bitmap) = XLevel(
+        items = {
+            val games = lib(c).games
+            val cached = gameItemCache[c]
+            if (cached?.first === games) cached.second
+            else {
+                val hidden = if (c == Console.ANDROID) emptySet() else prefs.hiddenGames(c)
+                ordered(c, games).filter { it.id !in hidden }.map { XItem(title = it.title, icon = icon, game = it) }.also { gameItemCache[c] = games to it }
+            }
+        },
+        emptyText = {
+            when (lib(c).state) {
+                GameLibrary.State.NO_FOLDER -> if (c == Console.ANDROID) "No games are chosen." else "No game folder is set."
+                GameLibrary.State.SCANNING -> "Please wait..."
+                GameLibrary.State.READY -> "There are no games."
+            }
+        },
+        gameList = true,
+    )
+
+    /** Game › PS2 Games and the like: the list, or the offer to pick a folder when there is none. */
+    /** "12 games" under a console in the Game menu: the games its list shows, so hidden ones aren't counted. */
+    private fun gameCount(c: Console, list: XLevel): String = when {
+        c.hasFolders && prefs.folders(c).isEmpty() -> "No game folder is set"
+        else -> {
+            val n = list.items().size
+            if (n == 0 && lib(c).state == GameLibrary.State.SCANNING) "Please wait..."
+            else {
+                val count = if (n == 1) "1 game" else "$n games"
+                val up = if (c == Console.PSP) library.upscaling else null
+                if (up != null) "$count   Upscaling art: ${up.first} of ${up.second}" else count
+            }
+        }
+    }
+
+    private fun consoleItem(c: Console, itemIcon: Bitmap, gameIcon: Bitmap): XItem {
+        val list = gameListFor(c, gameIcon)
+        lateinit var item: XItem
+        item = XItem(title = c.listTitle, icon = itemIcon, subtitle = { gameCount(c, list) }, options = { consoleOptions(c) }, action = {
+            if (prefs.folders(c).isEmpty()) {
+                xmb.showDialog("No ${c.label} game folder is set.\nSelect the folder that contains your ${c.label} games?", listOf("Yes", "No")) { b ->
+                    xmb.closeDialog()
+                    if (b == 0) pickFolder(c)
+                }
+            } else xmb.openLevel(item, list)
+        })
+        return item
+    }
+    // ------------------------------------------------------------ the Game menu
+
+    private lateinit var gameCat: XCategory
+    private lateinit var savedDataItem: XItem
+    private val consoleItems = HashMap<Console, XItem>()
+
+    private fun consoleItemFor(c: Console): XItem = consoleItems.getOrPut(c) {
+        when (c) {
+            Console.ANDROID -> androidConsoleItem()
+            else -> consoleItem(c, pack.consoleIcon(c), pack.consoleGameIcon(c))
+        }
+    }
+
+    private val addConsoleItem by lazy {
+        XItem(title = "Add Console", icon = pack.addIcon(), subtitle = { "Add a console's games to this menu" }, action = { addConsole() })
+    }
+
+    /** Saved Data Utility, then the consoles in the player's order, then Add Console. */
+    private fun gameMenuItems(): List<XItem> =
+        (if (prefs.savedDataUtility) listOf(savedDataItem) else emptyList()) + prefs.consoles.map(::consoleItemFor) + addConsoleItem
+
+    private fun refreshGameMenu(select: Console? = null) {
+        val was = gameCat.items.getOrNull(gameCat.sel)
+        gameCat.items = gameMenuItems()
+        // The same entry stays selected when one is added or removed above it.
+        gameCat.items.indexOf(was).takeIf { it >= 0 }?.let { gameCat.sel = it; gameCat.anim = it.toFloat() }
+        if (select != null) gameCat.sel = gameCat.items.indexOf(consoleItemFor(select))
+        gameCat.sel = gameCat.sel.coerceIn(0, gameCat.items.size - 1)
+        xmb.refresh()
+    }
+
+    private fun consoleOf(item: XItem): Console? = consoleItems.entries.firstOrNull { it.value === item }?.key
+
+    /** △ on a console in the Game menu. */
+    private fun consoleOptions(c: Console): List<XOption> = listOfNotNull(
+        XOption("Reorder") {
+            xmb.startReorder(canMove = { consoleOf(it) != null }) { list ->
+                prefs.consoles = list.mapNotNull { consoleOf(it) }
+                refreshGameMenu()
+            }
+        },
+        if (c != Console.ANDROID) XOption("Emulator") {
+            xmb.openLevel(XItem(title = "${c.label} Emulator"), emulatorLevel(c))
+        } else XOption("Choose Games") { openChooser() },
+        if (c.hasFolders) XOption("Add Game Folder") { pickFolder(c) } else null,
+        XOption("Launch Screen Text") { askLaunchWord(c) },
+        if (c != Console.ANDROID && prefs.hiddenGames(c).isNotEmpty()) XOption("Hidden Games") { openHiddenGames(c) } else null,
+        XOption("Remove Console") { removeConsole(c) },
+    )
+
+    /** △ on a console › Launch Screen Text: up to three letters or digits for its game boot screen. */
+    private fun askLaunchWord(c: Console) {
+        askText("Launch Screen Text", "Up to 3 letters or numbers, shown when a ${c.label} game starts. Leave it empty for none.",
+            prefs.launchWord(c), "e.g. ${c.short.take(3)}") { t ->
+            val w = t.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
+            if (w.length > 3 || w.length < t.trim().length) {
+                xmb.showDialog("Use up to 3 letters (A to Z) or numbers.", listOf("OK")) { xmb.closeDialog() }
+            } else prefs.setLaunchWord(c, w)
+        }
+    }
+
+    /** △ › Hide Game: the game leaves its console's list until it's shown again from Hidden Games. */
+    private fun hideGame(game: Game) {
+        val c = game.console
+        prefs.setHiddenGames(c, prefs.hiddenGames(c) + game.id)
+        gameItemCache.remove(c)
+        xmb.refresh()
+    }
+
+    /** △ on a console › Hidden Games: the games hidden from its list; ○ shows one again. */
+    private fun openHiddenGames(c: Console) {
+        val icon = pack.consoleGameIcon(c)
+        xmb.openLevel(XItem(title = "Hidden Games"), XLevel(
+            items = {
+                val hidden = prefs.hiddenGames(c)
+                lib(c).games.filter { it.id in hidden }.map { g ->
+                    XItem(title = g.title, icon = icon, subtitle = { "Show this game in the list again" }, action = {
+                        prefs.setHiddenGames(c, prefs.hiddenGames(c) - g.id)
+                        gameItemCache.remove(c)
+                        xmb.refresh()
+                    })
+                }
+            },
+            emptyText = { "No games are hidden." },
+        ))
+    }
+
+    private fun removeConsole(c: Console) {
+        xmb.showDialog(
+            "Remove ${c.listTitle} from the Game menu?\nIts game folders, game order and hidden games are forgotten. Your game files are not deleted.\nAre you sure?",
+            listOf("Remove", "Cancel"), selected = 1,
+        ) { b ->
+            xmb.closeDialog()
+            if (b != 0) return@showDialog
+            prefs.consoles = prefs.consoles - c
+            if (c.hasFolders) prefs.setFolders(c, emptyList())
+            prefs.setGameOrder(c, emptyList())
+            prefs.setHiddenGames(c, emptySet())
+            consoleItems.remove(c)
+            gameItemCache.remove(c)
+            refreshGameMenu()
+        }
+    }
+
+    /** Game › Add Console: every console not in the menu yet, with the emulator found for it. */
+    private fun addConsole() {
+        val items = Console.values().filter { it !in prefs.consoles }.map { c ->
+            XItem(
+                title = c.listTitle, icon = pack.consoleIcon(c),
+                subtitle = {
+                    if (c == Console.ANDROID) "Apps you choose" else
+                        Emulators.pick(this, c, null)?.let { "Emulator found: " + Emulators.nameOf(this, c, it.key) } ?: "No emulator found on this device"
+                },
+                action = {
+                    prefs.consoles = prefs.consoles + c
+                    xmb.closeLevel()
+                    refreshGameMenu(select = c)
+                    if (c.hasFolders) {
+                        xmb.showDialog("Select the folder that contains your ${c.label} games?", listOf("Yes", "Later")) { b ->
+                            xmb.closeDialog()
+                            if (b == 0) pickFolder(c)
+                        }
+                    } else openChooser()
+                },
+            )
+        }
+        xmb.openLevel(addConsoleItem, XLevel(items = { items }, emptyText = { "Every console is in the menu." }))
+    }
+
     private var saveItems: List<XItem> = emptyList()
     private var saveItemsFor: List<Game>? = null
+
+    private val memstickIcon by lazy { icon("memstick") }
 
     private fun buildMenu(): List<XCategory> {
         val gameIcon = icon("cat_game")
         val memstick = icon("memstick_fill") // the PSP's Memory Stick icon is a filled card
         val savedData = icon("memstick") // same card as Game Folder Settings
 
-        val gameList = XLevel(
-            items = {
-                if (gameItemsFor !== library.games) {
-                    gameItemsFor = library.games
-                    gameItems = library.games.map { XItem(title = it.title, icon = gameIcon, game = it) }
-                }
-                gameItems
-            },
-            emptyText = {
-                when (library.state) {
-                    GameLibrary.State.NO_FOLDER -> "No game folder is set."
-                    GameLibrary.State.SCANNING -> "Please wait..."
-                    GameLibrary.State.READY -> "There are no games."
-                }
-            },
-            gameList = true,
-        )
-        lateinit var memstickItem: XItem
-        memstickItem = XItem(title = "PSP Games", icon = icon("psp"), subtitle = { freeSpace }, action = {
-            if (prefs.gameFolders.isEmpty()) {
-                xmb.showDialog("No game folder is set.\nSelect the folder that contains your ISO / CSO files?", listOf("Yes", "No")) { b ->
-                    xmb.closeDialog()
-                    if (b == 0) pickFolder()
-                }
-            } else xmb.openLevel(memstickItem, gameList)
-        })
+        // Each console's games show its disc (a UMD for the PSP) until their own icon is loaded or when they have none.
 
         val settings = XCategory(
             "Settings", icon("cat_settings"), listOf(
                 XItem(
-                    title = "Game Folder Settings", icon = icon("memstick"),
-                    subtitle = {
-                        val folders = prefs.gameFolders
-                        when (folders.size) {
-                            0 -> "Not set"
-                            1 -> folderName(folders[0])
-                            else -> "${folders.size} folders"
-                        }
+                    title = "Game Folder Settings", icon = memstickIcon,
+                    subtitle = { "Folder locations for games from each console" },
+                    sub = run {
+                        // Built once per console: making the entries (and their icons) on every frame made this slow.
+                        val entries = HashMap<Console, XItem>()
+                        var listed: List<Console>? = null
+                        var items: List<XItem> = emptyList()
+                        XLevel(items = {
+                            val consoles = prefs.consoles
+                            if (consoles != listed) {
+                                listed = consoles
+                                items = consoles.filter { it.hasFolders }.map { c ->
+                                    entries.getOrPut(c) { XItem(title = c.listTitle, icon = memstickIcon, subtitle = { folderSummary(c) }, sub = folderLevel(c)) }
+                                }
+                            }
+                            items
+                        }, emptyText = { "" })
                     },
-                    sub = folderLevel(),
                 ),
+                XItem(
+                    title = "Game Music Folder", icon = icon("folder_music"),
+                    subtitle = { "Game music, matched by name" },
+                    value = { prefs.musicFolder?.let { folderName(it) } ?: "Not set" },
+                    action = { musicFolderMenu() },
+                ),
+                scraperItem(),
+                upscaleItem(),
                 XItem(
                     title = "Theme Settings", icon = icon("theme"), sub = level(
                         XItem(
@@ -372,17 +838,48 @@ class MainActivity : Activity(), XmbHost {
                             swatch = { Themes.swatch(prefs.theme) },
                             choices = { Themes.choices }, current = { prefs.theme },
                             choiceSwatch = { Themes.swatch(it) },
-                            onChoose = { prefs.theme = it; waves.setPalette(Themes.current(it)) },
+                            onChoose = { prefs.theme = it; waves.setPalette(palette()) },
+                        ),
+                        toggle("Vibrant Mode", icon("theme"), { prefs.vibrant }, {
+                            prefs.vibrant = it
+                            applyVibrant()
+                        }, info = "Richer colours for the app icons and the waves, for screens that look washed out."),
+                        XItem(
+                            title = "Custom Colour", icon = icon("theme"),
+                            subtitle = { "Your own colour for the waves, as the Custom Colour theme" },
+                            swatch = { 0xFF000000.toInt() or prefs.customColor },
+                            action = { colourSliders() },
+                        ),
+                        XItem(
+                            title = "Background", icon = icon("theme_wallpaper"),
+                            subtitle = { "The waves, or a picture or GIF of your own" },
+                            value = { if (prefs.customBackground && backgroundFile.isFile) "Your Picture" else "Waves" },
+                            choices = {
+                                listOf("waves" to "Waves") + (if (backgroundFile.isFile) listOf("own" to "Your Picture") else emptyList()) +
+                                    ("pick" to "Choose Picture or GIF...")
+                            },
+                            current = { if (prefs.customBackground && backgroundFile.isFile) "own" else "waves" },
+                            onChoose = { k ->
+                                when (k) {
+                                    "waves" -> { prefs.customBackground = false; applyBackground() }
+                                    "own" -> { prefs.customBackground = true; applyBackground(fade = true) }
+                                    else -> pickBackground()
+                                }
+                            },
                         ),
                         toggle("Wave Animation", icon("theme_wallpaper"), { waveAnimated }, {
                             waveAnimated = it; waves.setAnimated(it)
                         }),
                         XItem(
-                            title = "Icons, Font and Sounds", icon = icon("theme_wallpaper"),
-                            value = { if (prefs.useImported && pack.installed) "XMB Assets" else "Original" },
-                            choices = { listOf("imported" to "XMB Assets", "builtin" to "Original") },
+                            title = "XMB Icons", icon = icon("theme_wallpaper"),
+                            subtitle = { if (pack.installed) pack.summary() else "Load an icon pack from a folder" },
+                            value = { if (prefs.useImported && pack.installed) "Icon Pack" else "Original" },
+                            choices = {
+                                (if (pack.installed) listOf("imported" to "Icon Pack") else emptyList()) +
+                                    listOf("builtin" to "Original", "load" to "Load Icon Pack...")
+                            },
                             current = { if (prefs.useImported && pack.installed) "imported" else "builtin" },
-                            onChoose = { setLook(it == "imported") },
+                            onChoose = { if (it == "load") pickAssetFolder() else setLook(it == "imported") },
                         ),
                     )
                 ),
@@ -394,14 +891,33 @@ class MainActivity : Activity(), XmbHost {
                             if (!it) snd0.stop()
                         }),
                         toggle("XMB Background Music", icon("cat_music"), { prefs.bgm }, { prefs.bgm = it; sfx.setBgm(it) }),
+                        XItem(title = "Custom Sounds", icon = icon("sound"), subtitle = {
+                            val n = AssetPack.SOUND_NAMES.count { pack.customSound(it.first) != null }
+                            if (n == 0) "All default" else if (n == 1) "1 sound replaced" else "$n sounds replaced"
+                        }, sub = XLevel(items = { soundItems() }, emptyText = { "" })),
                     )
                 ),
                 XItem(
                     title = "System Settings", icon = icon("system_settings"), sub = level(
                         toggle("Power-On Animation", icon("psp"), { prefs.bootAnim }, { prefs.bootAnim = it }),
-                        toggle("Game Boot Animation", icon("umd"), { prefs.launchAnim }, { prefs.launchAnim = it }),
                         XItem(
-                            title = "Hide PPSSPP Loading", icon = icon("umd"),
+                            title = "Power-On Message", icon = icon("psp"),
+                            subtitle = { "Shown between the lines at power-on" },
+                            value = { if (bootMessage() != null) "Custom" else "None" },
+                            action = {
+                                askText("Power-On Message", "Leave it empty for none.", bootMessage().orEmpty(), "Message") { m ->
+                                    prefs.bootMessage = m.trim()
+                                    xmb.refresh()
+                                }
+                            },
+                        ),
+                        toggle("Game Boot Animation", icon("umd"), { prefs.launchAnim }, { prefs.launchAnim = it }),
+                        toggle("Saved Data Utility", icon("memstick"), { prefs.savedDataUtility }, {
+                            prefs.savedDataUtility = it
+                            refreshGameMenu()
+                        }, info = "Shows PPSSPP's saved data at the top of the Game menu."),
+                        XItem(
+                            title = "Hide Emulator Loading", icon = icon("umd"),
                             value = { curtainLabel(prefs.curtainMs) },
                             choices = { CURTAIN_CHOICES.map { it.toString() to curtainLabel(it) } },
                             current = { prefs.curtainMs.toString() },
@@ -410,6 +926,14 @@ class MainActivity : Activity(), XmbHost {
                                 if (prefs.curtainMs > 0 && !curtain.allowed) askCurtainPermission {}
                             },
                         ),
+                        toggle("16:9 Screen", icon("theme_wallpaper"), { prefs.screen169 }, {
+                            prefs.screen169 = it
+                            root.force169 = it
+                        }, info = "Shows everything in a 16:9 area with black bars at the edges, so wide phone screens look like a PSP or Vita screen."),
+                        toggle("Performance Mode", icon("system_settings"), { prefs.perfMode }, {
+                            prefs.perfMode = it
+                            applyPerformance()
+                        }, info = "For slower phones: smoother menus with the waves drawn at a lower resolution, and the bubbles' 3D curve and moving glint left out."),
                         toggle("Animated Game Icons", icon("remote_play"), { prefs.iconVideo }, {
                             prefs.iconVideo = it
                             if (!it) stopVideo()
@@ -424,33 +948,21 @@ class MainActivity : Activity(), XmbHost {
                     )
                 ),
                 XItem(
-                    title = "Emulator Settings", icon = icon("game_sharing"), sub = level(
-                        XItem(
-                            title = "Emulator", icon = icon("game_sharing"),
-                            value = { emulatorLabel(prefs.emulator) },
-                            choices = { listOf("auto" to "Automatic", "free" to "PPSSPP", "gold" to "PPSSPP Gold") },
-                            current = { prefs.emulator },
-                            onChoose = { prefs.emulator = it },
-                        ),
-                        XItem(title = "Get PPSSPP", icon = icon("network_update"), action = { Ppsspp.openStore(this) }),
-                    )
+                    title = "Emulator Settings", icon = icon("game_sharing"), sub = run {
+                        val items = HashMap<Console, XItem>()
+                        XLevel(items = {
+                            prefs.consoles.filter { it != Console.ANDROID }.map { c -> items.getOrPut(c) { emulatorItem(c) } }
+                        }, emptyText = { "" })
+                    }
                 ),
                 XItem(
                     title = "System Information", icon = icon("psp"), sub = level(
                         XItem(title = "System Software", icon = icon("psp"), value = { "Version ${appVersion()}" }),
-                        XItem(title = "PPSSPP", icon = icon("game_sharing"), value = {
-                            Ppsspp.pick(this, prefs.emulator)?.let { pkg ->
-                                (if (pkg == Ppsspp.GOLD) "Gold " else "") + (Ppsspp.version(this, pkg) ?: "")
-                            } ?: "Not installed"
-                        }),
-                        XItem(title = "Games", icon = icon("memstick"), value = { library.games.size.toString() }),
+                        XItem(title = "PSP Emulator", icon = icon("game_sharing"), value = { emulatorName(Console.PSP) }),
+                        XItem(title = "PS2 Emulator", icon = icon("game_sharing"), value = { emulatorName(Console.PS2) }),
+                        XItem(title = "PS1 Emulator", icon = icon("game_sharing"), value = { emulatorName(Console.PS1) }),
+                        XItem(title = "Games", icon = icon("memstick"), value = { prefs.consoles.sumOf { lib(it).games.size }.toString() }),
                     )
-                ),
-                XItem(title = "Rescan Games", icon = icon("network_update"), action = { rescan() }),
-                XItem(
-                    title = "XMB Asset Folder", icon = icon("theme_wallpaper"),
-                    subtitle = { pack.summary() },
-                    action = { pickAssetFolder() },
                 ),
                 XItem(
                     title = "Open Home App", icon = icon("home"),
@@ -496,7 +1008,6 @@ class MainActivity : Activity(), XmbHost {
             },
             gameList = true,
         )
-        lateinit var savedDataItem: XItem
         savedDataItem = XItem(title = "Saved Data Utility", icon = savedData, action = {
             if (prefs.saveFolder == null) {
                 xmb.showDialog(
@@ -511,23 +1022,139 @@ class MainActivity : Activity(), XmbHost {
                 xmb.openLevel(savedDataItem, saveList)
             }
         })
-        lateinit var appsItem: XItem
-        appsItem = XItem(title = "Android Apps", icon = icon("android_apps"), subtitle = {
-            val n = prefs.apps.size
-            if (n == 0) "Choose apps to show here" else if (n == 1) "1 app" else "$n apps"
-        }, action = { openApps(appsItem) })
-        // Saved Data Utility sits above PSP Games, which stays selected; Android Apps below.
-        val game = XCategory("Game", gameIcon, listOf(savedDataItem, memstickItem, appsItem)).apply { sel = 1; anim = 1f }
+        // Saved Data Utility sits above the consoles; the first console stays selected.
+        val game = XCategory("Game", gameIcon, emptyList()).also { gameCat = it }
+        game.items = gameMenuItems()
+        game.sel = (if (prefs.savedDataUtility) 1 else 0).coerceAtMost(game.items.size - 1); game.anim = game.sel.toFloat()
         val network = XCategory(
             "Network", icon("cat_network"), listOf(
                 XItem("Internet Browser", icon("browser"), action = { openBrowser() }),
-                XItem("PPSSPP Website", icon("rss"), action = { openUrl("https://www.ppsspp.org/") }),
             )
         )
         return listOf(settings, photo, music, videoCat, game, network)
     }
 
     private var waveAnimated = true
+
+    // ------------------------------------------------------------ custom background
+
+    private lateinit var background: android.widget.ImageView
+    private val backgroundFile get() = java.io.File(filesDir, "background")
+    /** A picture of the player's own is showing, so the waves underneath are paused. */
+    private var backgroundShown = false
+
+    /** Shows the player's picture or GIF behind the menu (fading in when [fade]), or the waves again. */
+    private fun applyBackground(fade: Boolean = false) {
+        val use = prefs.customBackground && backgroundFile.isFile
+        if (!use) {
+            if (backgroundShown) { backgroundShown = false; waves.onResume() }
+            if (background.visibility == View.VISIBLE) {
+                // The waves start underneath, and the picture fades away over them.
+                background.animate().cancel()
+                background.animate().alpha(0f).setDuration(900).withEndAction {
+                    if (!backgroundShown) { background.setImageDrawable(null); background.visibility = View.GONE }
+                }.start()
+            }
+            return
+        }
+        background.animate().cancel()
+        val d = try {
+            if (Build.VERSION.SDK_INT >= 28) android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(backgroundFile)) { dec, info, _ ->
+                // Big photos are scaled to the screen; there is no point keeping more pixels.
+                val max = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+                val big = maxOf(info.size.width, info.size.height)
+                if (big > max) dec.setTargetSampleSize((big / max).coerceAtLeast(1))
+            } else android.graphics.drawable.BitmapDrawable(resources, android.graphics.BitmapFactory.decodeFile(backgroundFile.path))
+        } catch (e: Exception) { null }
+        if (d == null) { prefs.customBackground = false; applyBackground(); return }
+        background.setImageDrawable(d)
+        if (Build.VERSION.SDK_INT >= 28 && d is android.graphics.drawable.AnimatedImageDrawable) { d.repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE; d.start() }
+        background.visibility = View.VISIBLE
+        if (fade) { background.alpha = 0f; background.animate().alpha(1f).setDuration(1200).start() } else background.alpha = 1f
+        if (!backgroundShown) { backgroundShown = true; waves.onPause() }
+    }
+
+    private fun pickBackground() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*")
+        try {
+            @Suppress("DEPRECATION") startActivityForResult(intent, REQ_BACKGROUND)
+        } catch (e: Exception) {
+            xmb.showDialog("This device has no file picker.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    private fun backgroundPicked(uri: Uri) {
+        xmb.showDialog("Please wait...", emptyList()) {}
+        loader.execute {
+            val ok = try {
+                val tmp = java.io.File(filesDir, "background.new")
+                contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                tmp.length() > 0 && tmp.renameTo(backgroundFile)
+            } catch (e: Exception) { false }
+            runOnUiThread {
+                xmb.closeDialog()
+                if (ok) { prefs.customBackground = true; applyBackground(fade = true) }
+                else xmb.showDialog("That picture could not be used.", listOf("OK")) { xmb.closeDialog() }
+                xmb.refresh()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ custom colour
+
+    /**
+     * A colour from the two sliders: [hue] round the colour wheel, and [shade] from dark (0) through
+     * the full colour (0.5) to pale (1).
+     */
+    private fun sliderColour(hue: Float, shade: Float): Int {
+        val sat = if (shade <= 0.5f) 1f else 1f - (shade - 0.5f) * 1.7f
+        val v = if (shade >= 0.5f) 1f else 0.25f + shade * 1.5f
+        return android.graphics.Color.HSVToColor(floatArrayOf(hue * 360f, sat, v))
+    }
+
+    /** Theme Settings › Custom Colour: Colour and Shade sliders, the waves following as they move. */
+    private fun colourSliders() {
+        val before = prefs.customColor
+        val beforeTheme = prefs.theme
+        val hsv = FloatArray(3).also { android.graphics.Color.colorToHSV(0xFF000000.toInt() or before, it) }
+        val shade = if (hsv[1] < 0.999f) 0.5f + (1f - hsv[1]) / 1.7f else ((hsv[2] - 0.25f) / 1.5f).coerceAtMost(0.5f)
+        lateinit var colour: XSlider
+        lateinit var tone: XSlider
+        colour = XSlider("Colour", hsv[0] / 360f) { h -> sliderColour(h, tone.value) }
+        tone = XSlider("Shade", shade.coerceIn(0f, 1f)) { t -> sliderColour(colour.value, t) }
+        xmb.showSliders("Custom Colour", listOf(colour, tone), onChange = {
+            setCustomColour(sliderColour(colour.value, tone.value))
+        }) { b ->
+            xmb.closeDialog()
+            if (b != 0) {
+                // Cancel puts back the colour (and theme) from before.
+                prefs.customColor = before
+                Themes.customBase = before
+                prefs.theme = beforeTheme
+                waves.setPalette(palette())
+                xmb.refresh()
+            }
+        }
+    }
+
+    private fun setCustomColour(c: Int) {
+        prefs.customColor = c and 0xFFFFFF
+        Themes.customBase = prefs.customColor
+        prefs.theme = "custom"
+        waves.setPalette(palette())
+        xmb.refresh()
+    }
+
+    private fun androidConsoleItem(): XItem {
+        val androidList = gameListFor(Console.ANDROID, icon("android_apps"))
+        lateinit var androidItem: XItem
+        androidItem = XItem(title = Console.ANDROID.listTitle, icon = icon("android_apps"), subtitle = {
+            if (prefs.apps.isEmpty()) "Choose the games to show here" else gameCount(Console.ANDROID, androidList)
+        }, options = { consoleOptions(Console.ANDROID) }, action = {
+            if (prefs.apps.isEmpty()) openChooser() else xmb.openLevel(androidItem, androidList)
+        })
+        return androidItem
+    }
 
     /** "Free Space 119 GB" for the volume holding the games folder, shown under Memory Stick. */
     private var freeSpace: String? = null
@@ -554,11 +1181,67 @@ class MainActivity : Activity(), XmbHost {
 
     private fun curtainLabel(ms: Int) = if (ms <= 0) "Off" else if (ms == 1000) "1 Second" else "${ms / 1000} Seconds"
 
-    private fun emulatorLabel(key: String) = when (key) {
-        "free" -> "PPSSPP"
-        "gold" -> "PPSSPP Gold"
-        else -> "Automatic"
+    /** Emulator Settings › PS2 Emulator: the known emulators that are installed, or any other app. */
+    private fun emulatorItem(c: Console): XItem = XItem(
+        title = "${c.label} Emulator", icon = icon("game_sharing"),
+        value = { Emulators.pick(this, c, prefs.emulatorFor(c))?.let { Emulators.nameOf(this, c, it.key) } ?: "Not found" },
+        sub = emulatorLevel(c),
+    )
+
+    /** The known emulators for [c] that are installed (found automatically), or any other app. */
+    private fun emulatorLevel(c: Console) = XLevel(items = {
+        val known = Emulators.installedFor(this, c)
+        known.map { (key, label) -> XItem(title = label, icon = icon("game_sharing"), action = { setEmulator(c, key) }) } +
+            XItem(title = "Other App", icon = icon("android_apps"), subtitle = { "Any app that opens game files" }, action = { chooseOtherEmulator(c) })
+    }, emptyText = { "" })
+
+    private fun setEmulator(c: Console, pkg: String) {
+        prefs.setEmulatorFor(c, pkg)
+        xmb.closeLevel()
     }
+
+    /** Set while "Other App" picks one game's emulator rather than its console's. */
+    private var chooseOtherFor: ((String) -> Unit)? = null
+
+    /** △ › Emulator on a game: its console's emulator (found automatically), or another just for it. */
+    private fun chooseGameEmulator(game: Game) {
+        val c = game.console
+        val current = prefs.gameEmulator(game.id)
+        val defaultName = Emulators.pick(this, c, prefs.emulatorFor(c))?.let { Emulators.nameOf(this, c, it.key) } ?: "none found"
+        fun mark(on: Boolean) = if (on) "\u2713 " else ""
+        val options = ArrayList<XOption>()
+        options += XOption(mark(current == null) + "Console's Emulator ($defaultName)") { prefs.setGameEmulator(game.id, null) }
+        for ((key, label) in Emulators.installedFor(this, c)) {
+            options += XOption(mark(current == key) + label) { prefs.setGameEmulator(game.id, key) }
+        }
+        options += XOption("Other App...") {
+            chooseOtherFor = { pkg -> prefs.setGameEmulator(game.id, pkg) }
+            chooseOtherEmulator(c)
+        }
+        xmb.showOptions(options)
+    }
+
+    private fun chooseOtherEmulator(c: Console) {
+        xmb.showDialog("Please wait...", emptyList()) {}
+        loader.execute {
+            val all = androidApps.installed()
+            runOnUiThread {
+                xmb.closeDialog()
+                val items = all.map { app ->
+                    XItem(title = app.label, icon = app.icon, plainIcon = true, action = {
+                        val then = chooseOtherFor
+                        if (then != null) { chooseOtherFor = null; then(app.pkg); xmb.closeLevel() }
+                        else { prefs.setEmulatorFor(c, app.pkg); xmb.closeLevel(); xmb.closeLevel() }
+                    })
+                }
+                xmb.openLevel(XItem(title = "Other App"), XLevel(items = { items }, emptyText = { "No apps found." }))
+            }
+        }
+    }
+
+    /** The emulator [c]'s games start in, by name; "Not set" when none is installed. */
+    private fun emulatorName(c: Console): String =
+        Emulators.pick(this, c, prefs.emulatorFor(c))?.let { Emulators.nameOf(this, c, it.key) } ?: "Not set"
 
     private fun appVersion(): String = try {
         @Suppress("DEPRECATION") packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
@@ -586,14 +1269,27 @@ class MainActivity : Activity(), XmbHost {
 
     // ------------------------------------------------------------ game folder
 
-    private fun pickFolder() {
+    /** Which console Add Folder is picking for, until the picker answers. */
+    private var pickingFor = Console.PSP
+
+    private fun folderSummary(c: Console): String {
+        val folders = prefs.folders(c)
+        return when (folders.size) {
+            0 -> "Not set"
+            1 -> folderName(folders[0])
+            else -> "${folders.size} folders"
+        }
+    }
+
+    private fun pickFolder(c: Console = Console.PSP) {
+        pickingFor = c
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
         )
         // Start where PSP games usually live; the picker falls back to its default if it doesn't exist.
         intent.putExtra(
             DocumentsContract.EXTRA_INITIAL_URI,
-            prefs.gameFolders.lastOrNull() ?: Uri.parse("content://com.android.externalstorage.documents/document/primary%3APSP%2FGAME"),
+            prefs.folders(c).lastOrNull() ?: if (c == Console.PSP) Uri.parse("content://com.android.externalstorage.documents/document/primary%3APSP%2FGAME") else null,
         )
         try {
             @Suppress("DEPRECATION") startActivityForResult(intent, REQ_FOLDER)
@@ -602,51 +1298,10 @@ class MainActivity : Activity(), XmbHost {
         }
     }
 
-    /**
-     * The app works with its built-in look. Once, on first run, it mentions that a folder with your
-     * own font, icons and sounds can replace it.
-     */
-    private fun checkAssetPack() {
-        if (pack.installed || prefs.packOffered || xmb.hasDialog) return
-        prefs.packOffered = true
-        xmb.showDialog(
-            "You can replace the built-in font, icons and sounds with your own.\n" +
-                "Select a folder with them now, or later in Settings.",
-            listOf("Select", "Later"),
-            selected = 1,
-        ) { b ->
-            xmb.closeDialog()
-            if (b == 0) pickAssetFolder()
-        }
-    }
 
-    // ------------------------------------------------------------ Android apps
+    // ------------------------------------------------------------ Android games
 
-    private var shownApps: List<XItem> = emptyList()
-
-    /** Game › Android Apps: the chosen apps as bubbles, then Choose Apps. */
-    private fun openApps(parent: XItem) {
-        val chosen = prefs.apps
-        loader.execute {
-            val apps = androidApps.of(chosen)
-            runOnUiThread {
-                shownApps = apps.map { app ->
-                    XItem(title = app.label, icon = app.icon, plainIcon = true, action = { launchApp(app) })
-                }
-                val choose = XItem(title = "Choose Apps", icon = icon("android_apps"), action = { openChooser() })
-                xmb.openLevel(parent, XLevel(items = { shownApps + choose }, emptyText = { "" }))
-            }
-        }
-    }
-
-    private fun launchApp(app: AndroidApp) {
-        stopPreview()
-        if (!androidApps.launch(app.pkg)) {
-            xmb.showDialog("${app.label} could not be opened.", listOf("OK")) { xmb.closeDialog() }
-        }
-    }
-
-    /** Every installed app; selecting one adds it to Android Apps or takes it off again. */
+    /** Every installed app; selecting one adds it to Android Games or takes it off again. */
     private fun openChooser() {
         xmb.showDialog("Please wait...", emptyList()) {}
         loader.execute {
@@ -656,29 +1311,15 @@ class MainActivity : Activity(), XmbHost {
                 val items = all.map { app ->
                     XItem(
                         title = app.label, icon = app.icon, plainIcon = true,
-                        value = { if (app.pkg in prefs.apps) "Shown" else "" },
+                        value = { if (app.pkg in prefs.apps) "Added" else "" },
                         action = {
                             val list = prefs.apps
                             prefs.apps = if (app.pkg in list) list - app.pkg else list + app.pkg
-                            refreshShownApps()
+                            lib(Console.ANDROID).scan(emptyList())
                         },
                     )
                 }
-                xmb.openLevel(XItem(title = "Choose Apps"), XLevel(items = { items }, emptyText = { "No apps found." }))
-            }
-        }
-    }
-
-    /** Keeps the Android Apps list in step with the chooser. */
-    private fun refreshShownApps() {
-        val chosen = prefs.apps
-        loader.execute {
-            val apps = androidApps.of(chosen)
-            runOnUiThread {
-                shownApps = apps.map { app ->
-                    XItem(title = app.label, icon = app.icon, plainIcon = true, action = { launchApp(app) })
-                }
-                xmb.invalidate()
+                xmb.openLevel(XItem(title = "Choose Games"), XLevel(items = { items }, emptyText = { "No apps found." }))
             }
         }
     }
@@ -701,7 +1342,7 @@ class MainActivity : Activity(), XmbHost {
     /** Switches between the imported (XMB) assets and the built-in originals, then reloads the screen. */
     private fun setLook(imported: Boolean) {
         if (imported && !pack.installed) {
-            xmb.showDialog("No XMB assets are imported yet.\nSelect the folder that contains them?", listOf("Yes", "No")) { b ->
+            xmb.showDialog("No icon pack is loaded yet.\nSelect the folder that contains it?", listOf("Yes", "No")) { b ->
                 xmb.closeDialog()
                 if (b == 0) { prefs.useImported = true; pickAssetFolder() }
             }
@@ -710,6 +1351,64 @@ class MainActivity : Activity(), XmbHost {
         if (prefs.useImported == imported) return
         prefs.useImported = imported
         restartApp()
+    }
+
+    private var soundItemList: List<XItem>? = null
+
+    /** Settings › Sound Settings › Custom Sounds: each sound is a local file of your own or the default. */
+    private fun soundItems(): List<XItem> = soundItemList ?: AssetPack.SOUND_NAMES.map { (name, title) ->
+        XItem(
+            title = title, icon = icon("sound"),
+            value = { if (pack.customSound(name) != null) "Custom" else if (name == "bgm") "None" else "Default" },
+            choices = {
+                listOf("file" to "Choose File...") +
+                    (if (pack.customSound(name) != null) listOf("default" to (if (name == "bgm") "None" else "Default")) else emptyList())
+            },
+            current = { if (pack.customSound(name) != null) "file" else "default" },
+            onChoose = { if (it == "file") pickSound(name) else { pack.removeSound(name); reloadSounds() } },
+        )
+    }.also { soundItemList = it }
+
+    private var pickingSound: String? = null
+
+    private fun pickSound(name: String) {
+        pickingSound = name
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*")
+        try {
+            @Suppress("DEPRECATION") startActivityForResult(intent, REQ_SOUND)
+        } catch (e: Exception) {
+            pickingSound = null
+            xmb.showDialog("This device has no file picker.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    private fun soundPicked(uri: Uri) {
+        val name = pickingSound ?: return
+        pickingSound = null
+        val file = try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (e: Exception) { null } ?: "sound.ogg"
+        loader.execute {
+            val ok = try {
+                contentResolver.openInputStream(uri)!!.use { pack.setSound(name, file, it) }
+            } catch (e: Exception) { false }
+            runOnUiThread {
+                if (ok) { reloadSounds(); sfx.play(soundId(name) ?: Sfx.Id.OK, force = true) }
+                else xmb.showDialog("That file could not be used.\nChoose an OGG, MP3, WAV or FLAC file.", listOf("OK")) { xmb.closeDialog() }
+            }
+        }
+    }
+
+    private fun soundId(name: String) = Sfx.Id.values().firstOrNull { it.file == name }
+
+    /** Loads the sounds again after one was replaced. */
+    private fun reloadSounds() {
+        sfx.release()
+        sfx = Sfx(this, pack, prefs)
+        if (prefs.bgm) sfx.setBgm(true)
+        xmb.refresh()
     }
 
     private fun pickAssetFolder() {
@@ -730,7 +1429,7 @@ class MainActivity : Activity(), XmbHost {
                 when {
                     result == null -> xmb.showDialog("The folder could not be read.", listOf("OK")) { xmb.closeDialog() }
                     result.empty -> xmb.showDialog(
-                        "No XMB files were found in that folder.\nSee the README for the file names.", listOf("OK"),
+                        "No XMB icons were found in that folder.\nSee the README for the file names.", listOf("OK"),
                     ) { xmb.closeDialog() }
                     // Font, icons and sounds are loaded at start: rebuild the screen with them.
                     else -> { prefs.useImported = true; restartApp() }
@@ -758,8 +1457,30 @@ class MainActivity : Activity(), XmbHost {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_BACKGROUND) {
+            if (resultCode == RESULT_OK) data?.data?.let { backgroundPicked(it) }
+            return
+        }
+        if (requestCode == REQ_SOUND) {
+            if (resultCode == RESULT_OK) data?.data?.let { soundPicked(it) } else pickingSound = null
+            return
+        }
         if (requestCode == REQ_ASSETS && resultCode == RESULT_OK) {
             data?.data?.let { importAssets(it) }
+            return
+        }
+        if (requestCode == REQ_MUSIC) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) {
+                try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: SecurityException) {}
+                prefs.musicFolder = uri
+                xmb.refresh()
+                for (c in discLibraries.keys) lib(c).scan(prefs.folders(c))
+            }
+            return
+        }
+        if (requestCode == REQ_MEDIA) {
+            if (resultCode == RESULT_OK) data?.data?.let { mediaPicked(it) } else pickingMedia = null
             return
         }
         if (requestCode == REQ_SAVES && resultCode == RESULT_OK) {
@@ -779,67 +1500,57 @@ class MainActivity : Activity(), XmbHost {
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (e: SecurityException) {}
-        if (uri !in prefs.gameFolders) prefs.gameFolders = prefs.gameFolders + uri
+        val c = pickingFor
+        if (uri !in prefs.folders(c)) prefs.setFolders(c, prefs.folders(c) + uri)
         xmb.refresh()
-        rescan()
+        lib(c).scan(prefs.folders(c))
+        if (c == Console.PSP) refreshFreeSpace()
     }
 
     private fun rescan() {
-        library.scan(prefs.gameFolders)
+        for (c in prefs.consoles) lib(c).scan(prefs.folders(c))
     }
 
-    private var folderItems: List<XItem> = emptyList()
-    private var folderItemsFor: List<Uri>? = null
-
-    /** Settings › Game Folder Settings: every scanned folder (select one to remove it), then Add Folder. */
-    private fun folderLevel(): XLevel {
-        val card = icon("memstick")
-        val add = XItem(title = "Add Folder", icon = icon("folder_photo"), action = { pickFolder() })
+    /** Settings › Game Folder Settings › PS2 Games: every scanned folder (select one to remove it), then Add Folder. */
+    private fun folderLevel(c: Console): XLevel {
+        val card = memstickIcon
+        val add = XItem(title = "Add Folder", icon = icon("folder_photo"), action = { pickFolder(c) })
+        var itemsFor: List<Uri>? = null
+        var items: List<XItem> = emptyList()
         return XLevel(items = {
-            val folders = prefs.gameFolders
-            if (folders != folderItemsFor) {
-                folderItemsFor = folders
-                folderItems = folders.map { uri ->
-                    XItem(title = folderName(uri), icon = card, subtitle = { "Select to remove" }, action = { removeFolder(uri) })
+            val folders = prefs.folders(c)
+            if (folders != itemsFor) {
+                itemsFor = folders
+                items = folders.map { uri ->
+                    XItem(title = folderName(uri), icon = card, subtitle = { "Select to remove" }, action = { removeFolder(c, uri) })
                 } + add
             }
-            folderItems
+            items
         }, emptyText = { "" })
     }
 
-    private fun removeFolder(uri: Uri) {
+    private fun removeFolder(c: Console, uri: Uri) {
         xmb.showDialog("Remove this folder from the game list?\n${folderName(uri)}", listOf("Yes", "No"), selected = 1) { b ->
             xmb.closeDialog()
             if (b != 0) return@showDialog
-            prefs.gameFolders = prefs.gameFolders - uri
-            try {
-                contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (e: SecurityException) {}
+            prefs.setFolders(c, prefs.folders(c) - uri)
+            // The same folder may still be listed for another console.
+            if (Console.values().filter { it.hasFolders }.none { uri in prefs.folders(it) }) {
+                try {
+                    contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (e: SecurityException) {}
+            }
             xmb.refresh()
-            rescan()
+            lib(c).scan(prefs.folders(c))
             refreshFreeSpace()
         }
     }
 
     // ------------------------------------------------------------ PPSSPP
 
-    /** PPSSPP is required: until it is installed the user can't get past this dialog. */
+    /** Nothing is required any more: each console asks for its emulator when one of its games starts. */
     private fun checkEmulator() {
-        val installed = Ppsspp.installed(this).isNotEmpty()
-        if (installed) {
-            if (installDialogShown) { installDialogShown = false; xmb.closeDialog() }
-            checkAssetPack()
-            return
-        }
-        if (installDialogShown) return
-        installDialogShown = true
-        xmb.showDialog(
-            "PPSSPP is not installed.\nThis system needs the PPSSPP emulator to play games. Install it to continue.",
-            listOf("Install", "Check Again"),
-        ) { b ->
-            if (b == 0) Ppsspp.openStore(this)
-            else if (Ppsspp.installed(this).isNotEmpty()) { installDialogShown = false; xmb.closeDialog() }
-        }
+        if (installDialogShown) { installDialogShown = false; xmb.closeDialog() }
     }
 
     override fun onLaunch(game: Game) {
@@ -848,10 +1559,21 @@ class MainActivity : Activity(), XmbHost {
             xmb.showOptions(gameOptions(game))
             return
         }
-        val pkg = Ppsspp.pick(this, prefs.emulator)
-        if (pkg == null) { checkEmulator(); return }
-        if (prefs.ppssppOpen && Ppsspp.isStopped(this, pkg)) prefs.ppssppOpen = false // closed with Force stop
-        if (prefs.ppssppOpen) {
+        val own = prefs.gameEmulator(game.id)?.takeIf { game.console != Console.ANDROID }
+        val app = game.console == Console.ANDROID
+        val other = if (app) null else Emulators.pick(this, game.console, own ?: prefs.emulatorFor(game.console))
+        // PPSSPP needs closing before it takes another game (see [Prefs.ppssppOpen]).
+        val psp = other?.how == Emulator.How.PPSSPP
+        if (!app && other == null) {
+            xmb.showDialog(
+                "No ${game.console.label} emulator was found on this device.\nInstall one, or choose an app with △ › Emulator on ${game.console.listTitle}.",
+                listOf("OK"),
+            ) { xmb.closeDialog() }
+            return
+        }
+        val pkg = if (app) game.fileName else other!!.pkg
+        if (psp && prefs.ppssppOpen && Ppsspp.isStopped(this, pkg)) prefs.ppssppOpen = false // closed with Force stop
+        if (psp && prefs.ppssppOpen) {
             // Every time, until PPSSPP is closed: with Force stop or a swipe in Recents (both leave it
             // marked stopped), by its own Exit, or by restarting the device.
             xmb.showDialog("PPSSPP is still running.\nClose it first, then start the game again.", listOf("OK")) {
@@ -868,27 +1590,34 @@ class MainActivity : Activity(), XmbHost {
         // and the game boot sound waits for it.
         handler.removeCallbacksAndMessages(hoverToken)
         launching = true
-        val musicPlaying = snd0.playing
+        val musicPlaying = snd0.playing || clip.playing
         stopPreview()
         val go = {
             // Black over everything until PPSSPP has the game running, hiding the app switch and its loading screen.
             launchedAt = SystemClock.uptimeMillis()
             homeSinceLaunch = false
-            prefs.ppssppOpen = true
+            if (psp) prefs.ppssppOpen = true
             if (prefs.curtainMs > 0) curtain.show()
-            if (!Ppsspp.launch(this, pkg, game.uri)) {
+            launchExtraMs = if (app) 0L else Emulators.startDelayMs(other!!)
+            val started = when {
+                app -> androidApps.launch(pkg)
+                else -> Emulators.launch(this, other!!, game.uri, game.tree)
+            }
+            if (!started) {
+                if (psp) prefs.ppssppOpen = false
                 launching = false
                 curtain.hide()
                 removeIntro()
                 xmb.setChrome(1f, 1f)
-                xmb.showDialog("Could not start PPSSPP.", listOf("OK")) { xmb.closeDialog() }
+                val name = if (app) game.title else Emulators.nameOf(this, game.console, other!!.key)
+                xmb.showDialog("Could not start $name.", listOf("OK")) { xmb.closeDialog() }
             }
         }
         val begin = {
             if (prefs.launchAnim) {
                 // The menu and clock drop away first, leaving only the waves for the game boot to wash over.
                 xmb.setChrome(0f, 0f, speed = 25f)
-                showIntro(IntroView.Mode.GAME, onCue = { sfx.play(Sfx.Id.LAUNCH, force = true) }) { go() }
+                showIntro(IntroView.Mode.GAME, word = prefs.launchWord(game.console), onCue = { sfx.play(Sfx.Id.LAUNCH, force = true) }) { go() }
             } else {
                 sfx.play(Sfx.Id.LAUNCH)
                 go()
@@ -902,7 +1631,7 @@ class MainActivity : Activity(), XmbHost {
     /** Asks to draw over other apps, which the black screen while PPSSPP loads needs; then [after]. */
     private fun askCurtainPermission(after: () -> Unit) {
         xmb.showDialog(
-            "To keep the screen black while PPSSPP loads the game, allow XMB Launcher to display over other apps.\nOpen that setting now?",
+            "To keep the screen black while the emulator loads the game, allow XMB Launcher to display over other apps.\nOpen that setting now?",
             listOf("Yes", "No"),
         ) { b ->
             xmb.closeDialog()
@@ -916,13 +1645,16 @@ class MainActivity : Activity(), XmbHost {
         }
     }
 
-    private fun showIntro(mode: IntroView.Mode, onCue: () -> Unit, onDone: () -> Unit) {
+    private fun showIntro(mode: IntroView.Mode, word: String? = null, onCue: () -> Unit, onDone: () -> Unit) {
         removeIntro()
-        val v = IntroView(this, mode, pack.text("boot"), pack.text("gameboot"), onCue, onDone)
+        val v = IntroView(this, mode, bootMessage(), pack.text("gameboot"), word, onCue, onDone)
         intro = v
         goFullscreen()
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
+
+    /** The message set in System Settings; before one is set, an icon pack's boot.txt. */
+    private fun bootMessage(): String? = (prefs.bootMessage ?: pack.text("boot"))?.ifEmpty { null }
 
     private fun removeIntro() {
         intro?.let { root.removeView(it) }
@@ -1012,9 +1744,584 @@ class MainActivity : Activity(), XmbHost {
             }
             xmb.showDialog(lines, listOf("OK")) { xmb.closeDialog() }
         },
-        XOption("Add Game Folder") { pickFolder() },
+        XOption("Rename") { renameGame(game) },
+        XOption("Reorder") { reorderGame(game) },
+    ) + (if (game.console == Console.ANDROID) emptyList() else listOf(
+        XOption("Emulator") { chooseGameEmulator(game) },
+        XOption("Hide Game") { hideGame(game) },
+    )) + listOf(
+        XOption("Game Media") { openGameMedia(game) },
+    ) + (if (game.console == Console.ANDROID) listOf(
+        XOption("Choose Games") { openChooser() },
+        XOption("Remove from Android Games") {
+            prefs.apps = prefs.apps - game.fileName
+            lib(Console.ANDROID).scan(emptyList())
+        },
+    ) else listOf(
         XOption("Rescan Games") { rescan() },
+    ))
+
+    // ------------------------------------------------------------ PS1 / PS2 art
+
+    private fun mediaName(kind: String) = when (kind) {
+        DiscLibrary.ICON -> "icon"
+        DiscLibrary.BACKDROP -> "backdrop"
+        DiscLibrary.MUSIC -> "music"
+        else -> "movie"
+    }
+
+    /** A line of text from the on-screen keyboard (or a controller's), then [done] with it. */
+    private fun askText(title: String, message: String?, start: String, hint: String, password: Boolean = false, done: (String) -> Unit) {
+        val field = android.widget.EditText(this).apply {
+            this.hint = hint
+            isSingleLine = true
+            if (password) inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(start)
+            setSelection(text.length)
+            // The keyboard leaves the dialog in view (no full-screen typing box in landscape).
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        }
+        val dialog = android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title)
+            .apply { if (message != null) setMessage(message) }
+            .setView(field)
+            .setPositiveButton("OK") { _, _ -> done(field.text.toString().trim()) }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { goFullscreen(); xmb.requestFocus() }
+            .create()
+        field.setOnEditorActionListener { _, action, ev ->
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                (ev?.keyCode == android.view.KeyEvent.KEYCODE_ENTER && ev.action == android.view.KeyEvent.ACTION_DOWN)) {
+                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick(); true
+            } else false
+        }
+        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+        dialog.show()
+        field.requestFocus()
+    }
+
+    /** △ › Rename: the name shown for the game; its files keep theirs. Left empty, its own name comes back. */
+    private fun renameGame(game: Game) {
+        askText("Rename", "Leave it empty to go back to \"${game.originalTitle}\".", game.title, game.originalTitle) { name ->
+            val names = prefs.gameNames.toMutableMap()
+            if (name.isEmpty() || name == game.originalTitle) names.remove(game.id) else names[game.id] = name
+            prefs.gameNames = names
+            GameNames.names = names
+            gameItemCache.remove(game.console) // the list's names are made once per scan
+            xmb.refresh()
+        }
+    }
+
+    /** Reloads the open Game Media page's values after a change; null when no page is open. */
+    private var mediaPageReload: (() -> Unit)? = null
+
+    /**
+     * △ › Game Media: one page for a game's icon, backdrop, movie and music, each showing where it came
+     * from and opening the same three choices; then the name it is looked up by, and a fresh look-up.
+     */
+    private fun openGameMedia(game: Game) {
+        val lib = mediaLib(game.console) ?: return
+        var info: DiscLibrary.MediaInfo? = null
+        val reload = { lib.mediaInfo(game) { info = it; xmb.refresh() } }
+        mediaPageReload = reload
+        val psp = game.console == Console.PSP
+        fun from(kind: String): String {
+            val i = info ?: return ""
+            val src = i.sources[kind]
+            // A PSP game's own art is used unless HD art is on or the player chose something.
+            if (psp && src != "manual" && (src == null || !prefs.pspHdArt)) {
+                val own = when (kind) {
+                    DiscLibrary.ICON -> game.asset("ICON0.PNG"); DiscLibrary.BACKDROP -> game.asset("PIC1.PNG")
+                    DiscLibrary.MOVIE -> game.asset("ICON1.PMF"); else -> game.asset("SND0.AT3")
+                }
+                val x4 = when (kind) {
+                    DiscLibrary.ICON -> game.asset(GameLibrary.ICON0_X4); DiscLibrary.BACKDROP -> game.asset(GameLibrary.PIC1_X4); else -> null
+                }
+                return if (own == null) "None" else if (x4 != null && prefs.pspUpscale) "Disc, Upscaled" else "Disc"
+            }
+            return when (src) {
+                null -> "None"
+                "manual" -> "Your choice"
+                "sgdb" -> "SteamGridDB"
+                "ss" -> "ScreenScraper"
+                "tgdb" -> "TheGamesDB"
+                "igdb" -> "IGDB"
+                "libretro" -> "Libretro"
+                "folder" -> "Music folder"
+                "app" -> "App icon"
+                else -> "Automatic"
+            }
+        }
+        fun kindItem(kind: String, title: String, iconName: String, about: String): XItem {
+            val music = kind == DiscLibrary.MUSIC
+            val choices = listOf(
+                XItem(
+                    title = "Browse Online", icon = icon("network_update"),
+                    subtitle = { if (music) "The sound of ScreenScraper's gameplay videos" else "Choices from every source you're signed in to" },
+                    action = { browseOnline(game, kind) },
+                ),
+                XItem(
+                    title = "Choose a File", icon = icon("memstick"),
+                    subtitle = {
+                        when (kind) {
+                            DiscLibrary.MUSIC -> "A song or sound file on this device"
+                            DiscLibrary.MOVIE -> "A video, GIF or animated picture on this device"
+                            else -> "A picture on this device"
+                        }
+                    },
+                    action = { pickMediaFile(game, kind) },
+                ),
+                XItem(
+                    title = if (music && !psp) "Remove Music" else "Use Automatic", icon = icon("system_settings"),
+                    subtitle = {
+                        when {
+                            psp -> "Go back to the game's own" + (if (prefs.pspHdArt) ", or downloaded HD art" else "")
+                            music -> "No music for this game, unless the music folder has some"
+                            else -> "Go back to what was found on its own"
+                        }
+                    },
+                    action = { lib.useAutomatic(game, kind) { mediaChanged(game) } },
+                ),
+            )
+            return XItem(
+                title = title, icon = icon(iconName),
+                subtitle = { about },
+                value = { from(kind) },
+                sub = XLevel(items = { choices }, emptyText = { "" }),
+            )
+        }
+        val items = listOf(
+            kindItem(DiscLibrary.ICON, "Icon", "umd", "The picture shown in the game list"),
+            kindItem(DiscLibrary.BACKDROP, "Backdrop", "theme_wallpaper", "Shown behind the menu while the game is selected"),
+            kindItem(DiscLibrary.MOVIE, "Movie", "cat_video", "Plays in the icon while the game is selected"),
+            kindItem(DiscLibrary.MUSIC, "Music", "cat_music", "Plays while the game is selected"),
+            XItem(
+                title = "Search Name", icon = icon("browser"),
+                subtitle = { "The name every source looks the game up by. Change it if the wrong game is found" },
+                value = { info?.searchName ?: game.title },
+                action = {
+                    askText("Search Name", "The name to look this game up by. Leave it empty to use \"${game.title}\".",
+                        info?.searchName ?: game.title, game.title) { name ->
+                        lib.setSearchName(game, name.takeIf { it.isNotEmpty() && it != game.title }) { mediaChanged(game) }
+                    }
+                },
+            ),
+            XItem(
+                title = "Find Missing Media", icon = icon("network_update"),
+                subtitle = { "Asks every source again for what this game doesn't have" },
+                action = {
+                    lib.forgetMissing(game) {
+                        mediaChanged(game)
+                        if (psp && !prefs.pspHdArt) xmb.showDialog("Downloads for PSP games are off.\nTurn on HD Art for PSP Games in Settings › Screen Scraper, or use Browse Online.", listOf("OK")) { xmb.closeDialog() }
+                        else xmb.showDialog("Looking for this game's missing media.\nIt arrives in the background as it is found.", listOf("OK")) { xmb.closeDialog() }
+                    }
+                },
+            ),
+        )
+        xmb.openLevel(XItem(title = "Game Media"), XLevel(items = { items }, emptyText = { "" }))
+        reload()
+    }
+
+    /** Game Media › Icon (or another) › Browse Online: every source's choices, shown like games to pick from. */
+    private fun browseOnline(game: Game, kind: String) {
+        val lib = mediaLib(game.console) ?: return
+        val ss = prefs.screenScraper() != null
+        val any = if (kind == DiscLibrary.MUSIC) ss
+            else ss || prefs.sgdbKey != null || ((kind == DiscLibrary.ICON || kind == DiscLibrary.BACKDROP) && artSources().isNotEmpty())
+        if (!any) {
+            val which = when (kind) {
+                DiscLibrary.MUSIC -> "ScreenScraper"
+                DiscLibrary.MOVIE -> "SteamGridDB or ScreenScraper"
+                else -> "a source"
+            }
+            xmb.showDialog("Sign in to $which first:\nSettings › Screen Scraper.", listOf("OK")) { xmb.closeDialog() }
+            return
+        }
+        xmb.showDialog("Searching...", emptyList()) {}
+        lib.onlineChoices(game, kind) { list ->
+            when {
+                list == null -> xmb.showDialog("The sources can't be reached. Check the connection and try again.", listOf("OK")) { xmb.closeDialog() }
+                list.isEmpty() -> xmb.showDialog("Nothing was found for \"${game.title}\".\nIf it is listed under another name, change the Search Name.", listOf("OK")) { xmb.closeDialog() }
+                else -> lib.thumbnails(list.map { it.thumb.orEmpty() }) { thumbs ->
+                    xmb.closeDialog()
+                    val fallback = pack.consoleGameIcon(game.console)
+                    val items = list.mapIndexed { i, c ->
+                        val thumb = thumbs[i]
+                        XItem(
+                            title = c.label, icon = fallback, picture = thumb,
+                            onFocus = if (kind == DiscLibrary.BACKDROP && thumb != null) ({ xmb.showPics(thumb, null) }) else null,
+                            action = {
+                                xmb.showDialog("Please wait...", emptyList()) {}
+                                lib.chooseOnline(game, kind, c) { ok ->
+                                    xmb.closeDialog()
+                                    if (ok) { xmb.closeLevel(); mediaChanged(game) }
+                                    else xmb.showDialog("That ${mediaName(kind)} could not be used.", listOf("OK")) { xmb.closeDialog() }
+                                }
+                            },
+                        )
+                    }
+                    xmb.openLevel(XItem(title = "Browse Online"), XLevel(items = { items }, emptyText = { "" }, gameList = true))
+                }
+            }
+        }
+    }
+
+    /** The game and kind a file is being picked for, until the picker answers. */
+    private var pickingMedia: Pair<Game, String>? = null
+
+    private fun pickMediaFile(game: Game, kind: String) {
+        pickingMedia = game to kind
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+        when (kind) {
+            DiscLibrary.MUSIC -> intent.type = "audio/*"
+            DiscLibrary.MOVIE -> {
+                intent.type = "*/*"
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*", "image/gif", "image/webp", "image/apng"))
+            }
+            else -> intent.type = "image/*"
+        }
+        try {
+            @Suppress("DEPRECATION") startActivityForResult(intent, REQ_MEDIA)
+        } catch (e: Exception) {
+            xmb.showDialog("This device has no file picker.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    private fun mediaPicked(uri: Uri) {
+        val (game, kind) = pickingMedia ?: return
+        pickingMedia = null
+        val lib = mediaLib(game.console) ?: return
+        val name = try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (e: Exception) { null } ?: "file"
+        lib.chooseFile(game, kind, uri, name) { ok ->
+            if (ok) mediaChanged(game)
+            else xmb.showDialog("That file could not be used.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    /** Shows a game's new art: icons are loaded again, and its backdrop, music and movie restart. */
+    private fun mediaChanged(game: Game) {
+        mediaPageReload?.invoke()
+        xmb.clearIconCache()
+        lib(game.console).scan(prefs.folders(game.console))
+        if (hoverGame === game) {
+            stopPreview()
+            xmb.showPics(null, null)
+            startHover(game)
+        }
+    }
+
+    /** Settings › Game Music Folder: pick the folder, or stop using it. */
+    private fun musicFolderMenu() {
+        if (prefs.musicFolder == null) { pickMusicFolder(); return }
+        xmb.showOptions(listOf(
+            XOption("Change Folder") { pickMusicFolder() },
+            XOption("Stop Using This Folder") {
+                prefs.musicFolder?.let { uri ->
+                    try { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) {}
+                }
+                prefs.musicFolder = null
+                xmb.refresh()
+            },
+        ))
+    }
+
+    private fun pickMusicFolder() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
+        prefs.musicFolder?.let { intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, it) }
+        try {
+            @Suppress("DEPRECATION") startActivityForResult(intent, REQ_MUSIC)
+        } catch (e: Exception) {
+            xmb.showDialog("This device has no folder picker.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    /** TheGamesDB and IGDB, for those the player has entered keys for. */
+    private fun artSources(): List<DiscLibrary.ArtSource> {
+        val out = ArrayList<DiscLibrary.ArtSource>()
+        prefs.tgdbKey?.let { key -> out += DiscLibrary.ArtSource("tgdb", "TheGamesDB") { c, t -> ArtSources.TheGamesDb.art(key, c, t) } }
+        val id = prefs.igdbId
+        val secret = prefs.igdbSecret
+        if (id != null && secret != null) out += DiscLibrary.ArtSource("igdb", "IGDB") { c, t -> ArtSources.Igdb.art(id, secret, c, t) }
+        return out
+    }
+
+    /** Checks a key in the background; on success [save]s it and looks for missing pictures again. */
+    private fun checkSource(name: String, check: () -> Boolean?, save: () -> Unit) {
+        xmb.showDialog("Checking...", emptyList()) {}
+        loader.execute {
+            val ok = check()
+            runOnUiThread {
+                xmb.closeDialog()
+                when (ok) {
+                    true -> {
+                        save()
+                        xmb.refresh()
+                        xmb.showDialog("Signed in to $name.\nMissing game pictures will be fetched from it.", listOf("OK")) { xmb.closeDialog() }
+                        rescanForArt()
+                    }
+                    false -> xmb.showDialog("$name didn't accept that.", listOf("OK")) { xmb.closeDialog() }
+                    null -> xmb.showDialog("$name can't be reached.", listOf("OK")) { xmb.closeDialog() }
+                }
+            }
+        }
+    }
+
+    private fun askSsLogin() {
+        askText("ScreenScraper", "Your ScreenScraper user name.", prefs.ssUser.orEmpty(), "User name") { user ->
+            if (user.isEmpty()) return@askText
+            askText("ScreenScraper", "The password for $user.", "", "Password", password = true) { pass ->
+                if (pass.isEmpty()) return@askText
+                val login = ScreenScraper.Login(user, pass)
+                xmb.showDialog("Signing in...", emptyList()) {}
+                loader.execute {
+                    val ok = ScreenScraper.check(login)
+                    runOnUiThread {
+                        xmb.closeDialog()
+                        when (ok) {
+                            true -> {
+                                prefs.ssUser = user
+                                prefs.ssPassword = pass
+                                xmb.refresh()
+                                xmb.showDialog("Signed in to ScreenScraper.\nMissing art, movies and music will be fetched from it.", listOf("OK")) { xmb.closeDialog() }
+                                rescanForArt()
+                            }
+                            false -> xmb.showDialog("ScreenScraper didn't accept that user name and password.", listOf("OK")) { xmb.closeDialog() }
+                            null -> xmb.showDialog("ScreenScraper can't be reached.", listOf("OK")) { xmb.closeDialog() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Scans the consoles that fetch art again, so a new source fills in what is missing. */
+    private fun rescanForArt() {
+        for (c in discLibraries.keys) lib(c).scan(prefs.folders(c))
+        if (prefs.pspHdArt && Console.PSP in prefs.consoles) library.scan(prefs.folders(Console.PSP))
+    }
+
+    // ------------------------------------------------------------ Settings › Screen Scraper
+
+    /**
+     * Settings › Screen Scraper: what to download, then a page for each source (what it gives, its
+     * account, its own switches), laid out like the rest of the settings.
+     */
+    /** Settings › Upscale PSP Art: whether PSP games' own icons and backdrops are enlarged on the phone. */
+    private fun upscaleItem(): XItem = XItem(
+        title = "Upscale PSP Art", icon = icon("umd"),
+        subtitle = {
+            library.upscaling?.let { (done, all) -> "Upscaling now: $done of $all games done" }
+                ?: "Upscales each PSP game's own icon and backdrop 4x on this phone, once, in the background"
+        },
+        value = { if (prefs.pspUpscale) "On" else "Off" },
+        choices = { onOff }, current = { if (prefs.pspUpscale) "on" else "off" },
+        onChoose = {
+            prefs.pspUpscale = it == "on"
+            if (prefs.pspUpscale) upscaleNoticeShown = false
+            xmb.clearIconCache()
+            library.scan(prefs.folders(Console.PSP)) // enlarges what isn't yet, or shows the originals again
+        },
     )
+
+    /** The "please wait" notice is shown once per run of the upscaler. */
+    private var upscaleNoticeShown = false
+
+    /** The upscaler started, moved on, or finished: tell the player once, and keep the menu's counts current. */
+    private fun upscaleChanged(running: Boolean) {
+        xmb.refresh()
+        if (!running || !prefs.pspUpscale || upscaleNoticeShown || xmb.hasPopup || launching) return
+        val (_, all) = library.upscaling ?: return
+        upscaleNoticeShown = true
+        xmb.showDialog(
+            "Upscaling the art of $all PSP game" + (if (all == 1) "" else "s") + ".\n" +
+                "Please wait a minute: icons update as each one is done.\n" +
+                "You can keep using the menu meanwhile.",
+            listOf("OK"),
+        ) { xmb.closeDialog() }
+    }
+
+    private fun scraperItem(): XItem {
+        val net = icon("network_update")
+        fun signedIn(on: Boolean) = if (on) "Signed in" else "Off"
+        fun link(title: String, info: String, url: String) = XItem(title = title, icon = icon("browser"), subtitle = { info }, action = { openUrl(url) })
+        fun signOut(isIn: () -> Boolean, out: () -> Unit) = XItem(
+            title = "Sign Out", icon = icon("system_settings"),
+            subtitle = { if (isIn()) "Stop using this source" else "Not signed in" },
+            action = {
+                if (isIn()) { out(); xmb.refresh() }
+                else xmb.showDialog("You're not signed in to this source.", listOf("OK")) { xmb.closeDialog() }
+            },
+        )
+        fun kindToggle(title: String, get: () -> Boolean, set: (Boolean) -> Unit, info: String) =
+            toggle(title, icon("game_sharing"), get, { set(it); if (it) rescanForArt() }, info = info)
+
+        val download = XItem(
+            title = "What to Download", icon = icon("game_sharing"),
+            subtitle = { "Choose which kinds of media are fetched" },
+            value = {
+                listOfNotNull("Icons".takeIf { prefs.artIcons }, "Backdrops".takeIf { prefs.artBackdrops },
+                    "Movies".takeIf { prefs.artMovies }, "Music".takeIf { prefs.artMusic }).size.let { "$it of 4" }
+            },
+            sub = level(
+                kindToggle("Icons", { prefs.artIcons }, { prefs.artIcons = it }, "Title screens and wide pictures, shown as each game's icon"),
+                kindToggle("Backdrops", { prefs.artBackdrops }, { prefs.artBackdrops = it }, "Fan art shown behind the menu while a game is selected"),
+                kindToggle("Movies", { prefs.artMovies }, { prefs.artMovies = it }, "Short gameplay clips that play in the icon (ScreenScraper, SteamGridDB)"),
+                kindToggle("Music", { prefs.artMusic }, { prefs.artMusic = it }, "A clip of each game's sound (ScreenScraper); a music folder match comes first"),
+            ),
+        )
+        val findNow = XItem(
+            title = "Find Missing Media Now", icon = icon("network_update"),
+            subtitle = { "Looks again for anything games are missing, from every source that's on" },
+            action = { retryMissingArt() },
+        )
+        val sgdb = XItem(
+            title = "SteamGridDB", icon = net,
+            subtitle = { "Icons, backdrops and moving icons" },
+            value = { signedIn(prefs.sgdbKey != null) },
+            sub = level(
+                link("Get an API Key", "Sign in on steamgriddb.com, then open Preferences › API", Sgdb.KEY_PAGE),
+                XItem(title = "Enter API Key", icon = icon("system_settings"), subtitle = { "Paste the key copied from the website" }, action = { askSgdbKey() }),
+                signOut({ prefs.sgdbKey != null }) { prefs.sgdbKey = null },
+            ),
+        )
+        val ss = XItem(
+            title = "ScreenScraper", icon = net,
+            subtitle = { "Gameplay movies, music, title screens and fan art" },
+            value = { if (!ScreenScraper.available) "Unavailable" else signedIn(prefs.ssUser != null) },
+            sub = XLevel(items = {
+                if (!ScreenScraper.available) listOf(XItem(
+                    title = "Not Available in This Build", icon = icon("system_settings"),
+                    subtitle = { "ScreenScraper only lets in apps it has registered" },
+                    action = { xmb.showDialog("This build of the app has no ScreenScraper access.\nScreenScraper only lets in apps it has registered.", listOf("OK")) { xmb.closeDialog() } },
+                )) else listOf(
+                    link("Create an Account", "Free, on screenscraper.fr", ScreenScraper.SIGN_UP_PAGE),
+                    XItem(title = "Sign In", icon = icon("system_settings"), subtitle = { "Your ScreenScraper user name and password" },
+                        value = { prefs.ssUser ?: "" }, action = { askSsLogin() }),
+                    signOut({ prefs.ssUser != null }) { prefs.ssUser = null; prefs.ssPassword = null },
+                )
+            }, emptyText = { "" }),
+        )
+        val tgdb = XItem(
+            title = "TheGamesDB", icon = net,
+            subtitle = { "Title screens, screenshots and fan art" },
+            value = { signedIn(prefs.tgdbKey != null) },
+            sub = level(
+                link("Ask for an API Key", "Keys are given out on the TheGamesDB forum", ArtSources.TheGamesDb.KEY_PAGE),
+                XItem(title = "Enter API Key", icon = icon("system_settings"), subtitle = { "The key TheGamesDB gave you" }, action = { askTgdbKey() }),
+                signOut({ prefs.tgdbKey != null }) { prefs.tgdbKey = null },
+            ),
+        )
+        val igdb = XItem(
+            title = "IGDB", icon = net,
+            subtitle = { "Screenshots and artwork" },
+            value = { signedIn(prefs.igdbId != null) },
+            sub = level(
+                link("Make a Twitch Application", "Free on dev.twitch.tv: register an application to get a Client ID", ArtSources.Igdb.KEY_PAGE),
+                XItem(title = "Enter Client ID and Secret", icon = icon("system_settings"), subtitle = { "From the application's page on dev.twitch.tv" }, action = { askIgdbLogin() }),
+                signOut({ prefs.igdbId != null }) { prefs.igdbId = null; prefs.igdbSecret = null },
+            ),
+        )
+        val libretro = toggle("Libretro Thumbnails", net, { prefs.libretroArt }, {
+            prefs.libretroArt = it
+            if (it) rescanForArt()
+        }, info = "Title screens and snaps for older consoles' games, with no account")
+        val pspHd = toggle("HD Art for PSP Games", icon("umd"), { prefs.pspHdArt }, {
+            prefs.pspHdArt = it
+            xmb.clearIconCache()
+            library.scan(prefs.folders(Console.PSP)) // shows the disc's art again, or downloads
+        }, info = "Downloaded icons and backdrops replace the discs' small ones. Off: each disc's own art")
+        return XItem(
+            title = "Screen Scraper", icon = net,
+            subtitle = { "Art, movies and music for your games" },
+            value = {
+                val on = listOf(prefs.sgdbKey != null, prefs.screenScraper() != null, prefs.tgdbKey != null,
+                    prefs.igdbId != null, prefs.libretroArt).count { it }
+                "$on of 5 on"
+            },
+            sub = level(findNow, download, pspHd, sgdb, ss, tgdb, igdb, libretro),
+        )
+    }
+
+    private fun askTgdbKey() {
+        askText("TheGamesDB API Key", "Ask for a key on the TheGamesDB forum, then enter it here.", "", "API key") { key ->
+            if (key.isEmpty()) return@askText
+            checkSource("TheGamesDB", { ArtSources.TheGamesDb.check(key) }) { prefs.tgdbKey = key }
+        }
+    }
+
+    private fun askIgdbLogin() {
+        askText("IGDB", "On dev.twitch.tv, register an application, then copy its Client ID here.", prefs.igdbId.orEmpty(), "Client ID") { id ->
+            if (id.isEmpty()) return@askText
+            askText("IGDB", "Now its Client Secret (New Secret on the application's page).", "", "Client Secret", password = true) { secret ->
+                if (secret.isEmpty()) return@askText
+                checkSource("IGDB", { ArtSources.Igdb.check(id, secret) }) { prefs.igdbId = id; prefs.igdbSecret = secret }
+            }
+        }
+    }
+
+    /** Settings › Screen Scraper › Find Missing Media Now: forgets past look-ups that found nothing, then scans. */
+    private fun retryMissingArt() {
+        val libs = discLibraries.values.toList() + (if (prefs.pspHdArt && Console.PSP in prefs.consoles) listOf(pspMedia) else emptyList())
+        if (libs.isEmpty()) {
+            xmb.showDialog("There are no games to look for yet.", listOf("OK")) { xmb.closeDialog() }
+            return
+        }
+        var left = libs.size
+        for (l in libs) l.forgetMissing {
+            if (--left == 0) {
+                rescanForArt()
+                xmb.showDialog("Looking for missing media.\nIt arrives in the background as it is found.", listOf("OK")) { xmb.closeDialog() }
+            }
+        }
+    }
+
+    private fun askSgdbKey() {
+        val field = android.widget.EditText(this).apply {
+            hint = "API key"
+            isSingleLine = true
+            // A copied key is filled in, so pasting needs no keyboard.
+            val clip = (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                .primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()?.trim()
+            if (clip != null && Regex("^[0-9a-fA-F]{32}$").matches(clip)) setText(clip)
+        }
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("SteamGridDB API Key")
+            .setMessage("Sign in on steamgriddb.com, open Preferences › API, copy your key and paste it here.")
+            .setView(field)
+            .setPositiveButton("OK") { _, _ ->
+                val key = field.text.toString().trim()
+                if (key.isNotEmpty()) checkSgdbKey(key)
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { goFullscreen(); xmb.requestFocus() }
+            .show()
+    }
+
+    private fun checkSgdbKey(key: String) {
+        xmb.showDialog("Checking the key...", emptyList()) {}
+        loader.execute {
+            val ok = Sgdb.check(key)
+            runOnUiThread {
+                xmb.closeDialog()
+                when (ok) {
+                    true -> {
+                        prefs.sgdbKey = key
+                        xmb.refresh()
+                        xmb.showDialog("Signed in to SteamGridDB.\nMissing game art will be fetched from it.", listOf("OK")) { xmb.closeDialog() }
+                        for (c in discLibraries.keys) lib(c).scan(prefs.folders(c))
+                    }
+                    false -> xmb.showDialog("SteamGridDB didn't accept that key.", listOf("OK")) { xmb.closeDialog() }
+                    null -> xmb.showDialog("SteamGridDB can't be reached.", listOf("OK")) { xmb.closeDialog() }
+                }
+            }
+        }
+    }
 
     private fun saveOptions(game: Game, save: SaveInfo): List<XOption> = listOf(
         XOption("Information") {
@@ -1074,7 +2381,7 @@ class MainActivity : Activity(), XmbHost {
             loader.execute {
                 val p1 = game.pic1?.let { BitmapFactory.decodeFile(it.path) }
                 val p0 = game.pic0?.let { BitmapFactory.decodeFile(it.path) }
-                runOnUiThread { if (hoverGame === game) xmb.showPics(p1, p0) }
+                runOnUiThread { if (hoverGame === game && tab == 0) xmb.showPics(p1, p0) }
             }
         }, hoverToken, now + 400)
         handler.postAtTime({ startPreview(game) }, hoverToken, now + 900)
@@ -1084,17 +2391,40 @@ class MainActivity : Activity(), XmbHost {
         loader.execute {
             val sound = if (prefs.gameMusic) game.snd0?.readBytes() else null
             val movie = if (prefs.iconVideo) game.icon1?.readBytes() else null
+            val music = if (prefs.gameMusic) game.music else null
+            val clipMovie = if (prefs.iconVideo) game.movie else null
             runOnUiThread {
-                if (hoverGame !== game || launching) return@runOnUiThread
+                if (hoverGame !== game || launching || tab != 0) return@runOnUiThread
                 if (sound != null) {
                     sfx.duckBgm(true)
                     snd0.play(sound)
+                } else if (music != null) {
+                    sfx.duckBgm(true)
+                    clip.playMusic(music)
                 }
                 val surface = videoSurface
+                if (clipMovie != null && isAnimatedPicture(clipMovie)) {
+                    if (playAnimatedPicture(clipMovie) && hoverGame === game) {
+                        videoPlaying = true
+                        placeVideo()
+                    }
+                } else if (clipMovie != null && surface != null) {
+                    // Its own player: the music above may be playing on the other one.
+                    movieClip.playMovie(clipMovie, surface) { w, h ->
+                        runOnUiThread {
+                            if (hoverGame === game) {
+                                videoAspect = if (w > 0 && h > 0) w.toFloat() / h else 0f
+                                videoPlaying = true
+                                placeVideo()
+                            }
+                        }
+                    }
+                }
                 if (movie != null && surface != null) {
                     icon1.play(movie, surface) {
                         runOnUiThread {
                             if (hoverGame === game) {
+                                videoAspect = 0f // ICON1 is made for the icon's own shape
                                 videoPlaying = true
                                 placeVideo()
                             }
@@ -1105,14 +2435,108 @@ class MainActivity : Activity(), XmbHost {
         }
     }
 
+    private val movieClip = ClipPlayer()
+
+    /** Bumped whenever a movie stops or starts, so a fade that finishes late leaves the new one alone. */
+    private var movieGen = 0
+
+    /** Stops the movie; its last frame (and the blurred bars) fade out rather than vanish. */
     private fun stopVideo() {
         icon1.stop()
+        movieClip.stop()
         videoPlaying = false
-        video.alpha = 0f
+        handler.removeCallbacks(blurTick)
+        (animIcon.drawable as? android.graphics.drawable.AnimatedImageDrawable)?.stop()
+        val gen = ++movieGen
+        fadeOut(video)
+        fadeOut(movieBack)
+        fadeOut(animIcon) { if (movieGen == gen) animIcon.setImageDrawable(null) }
+    }
+
+    private fun fadeOut(v: View, then: (() -> Unit)? = null) {
+        v.animate().cancel()
+        if (v.alpha == 0f) { then?.invoke(); return }
+        v.animate().alpha(0f).setDuration(MOVIE_FADE_MS).withEndAction { then?.invoke() }.start()
+    }
+
+    private fun show(v: View) {
+        v.animate().cancel()
+        v.alpha = 1f
+    }
+
+    // ------------------------------------------------------------ the blurred bars beside a movie
+
+    private var grab: Bitmap? = null
+    private val backs = arrayOfNulls<Bitmap>(2)
+    private var backTurn = 0
+    private val backPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+
+    /** Refreshes [movieBack] from the playing movie a dozen times a second, while it shows. */
+    private val blurTick = object : Runnable {
+        override fun run() {
+            if (!videoPlaying || movieBack.alpha == 0f) return
+            blurFrame()
+            handler.postDelayed(this, BLUR_FRAME_MS)
+        }
+    }
+
+    /**
+     * The movie's current frame, cropped to the icon's shape, shrunk to a few pixels and darkened: stretched
+     * over the icon it is the same soft blur a still picture of another shape gets (see XmbView.tile).
+     */
+    private fun blurFrame() {
+        val src: View = if (animIcon.drawable != null) animIcon else video
+        if (src.width <= 0 || src.height <= 0) return
+        val gw = 48
+        val gh = (gw * src.height / src.width).coerceIn(4, 96)
+        val g = grab?.takeIf { it.width == gw && it.height == gh }
+            ?: Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888).also { grab?.recycle(); grab = it }
+        try {
+            if (src === video) {
+                if (video.getBitmap(g) == null) return
+            } else {
+                g.eraseColor(0)
+                val c = android.graphics.Canvas(g)
+                c.scale(gw.toFloat() / src.width, gh.toFloat() / src.height)
+                src.draw(c)
+            }
+        } catch (e: Exception) {
+            return
+        }
+        // Crop the frame's middle to the icon's 144:80, as the still icons do.
+        val box = 144f / 80f
+        val crop = if (gw.toFloat() / gh > box) {
+            val w = gh * box
+            android.graphics.Rect(((gw - w) / 2).toInt(), 0, ((gw + w) / 2).toInt(), gh)
+        } else {
+            val h = gw / box
+            android.graphics.Rect(0, ((gh - h) / 2).toInt(), gw, ((gh + h) / 2).toInt())
+        }
+        backTurn = 1 - backTurn
+        val out = backs[backTurn] ?: Bitmap.createBitmap(24, 13, Bitmap.Config.ARGB_8888).also { backs[backTurn] = it }
+        out.eraseColor(android.graphics.Color.BLACK)
+        val c = android.graphics.Canvas(out)
+        c.drawBitmap(g, crop, android.graphics.Rect(0, 0, out.width, out.height), backPaint)
+        c.drawColor(0x66000000)
+        movieBack.setImageBitmap(out)
+    }
+
+    private fun isAnimatedPicture(f: java.io.File) = f.extension.lowercase() in setOf("webp", "gif", "png", "apng")
+
+    private fun playAnimatedPicture(f: java.io.File): Boolean = try {
+        movieGen++
+        animIcon.animate().cancel()
+        val d = android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(f))
+        animIcon.setImageDrawable(d)
+        (d as? android.graphics.drawable.AnimatedImageDrawable)?.apply { repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE; start() }
+        true
+    } catch (e: Exception) {
+        false
     }
 
     private fun stopPreview() {
         snd0.stop()
+        clip.stop()
         sfx.duckBgm(false)
         stopVideo()
     }
@@ -1122,30 +2546,84 @@ class MainActivity : Activity(), XmbHost {
         placeVideo()
     }
 
+    /** The playing movie's width / height; 0 when it already has the icon's shape. */
+    private var videoAspect = 0f
+
     private fun placeVideo() {
-        val r = iconRect
-        if (r == null || !videoPlaying) {
-            video.alpha = 0f
+        val r0 = iconRect
+        // The movie plays on one of the two: a picture that moves, or a video.
+        val v: View = if (animIcon.drawable != null) animIcon else video
+        val other: View = if (v === video) animIcon else video
+        if (r0 == null || !videoPlaying) {
+            fadeOut(v)
+            fadeOut(movieBack)
+            handler.removeCallbacks(blurTick)
             return
         }
-        val lp = video.layoutParams
+        other.animate().cancel()
+        other.alpha = 0f
+        // A movie of another shape is shown whole, centred in the icon, not stretched or cropped.
+        val aspect = if (v === video) videoAspect else animIcon.drawable?.let { d ->
+            if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) d.intrinsicWidth.toFloat() / d.intrinsicHeight else 0f
+        } ?: 0f
+        var r: RectF = r0
+        val box = r0.width() / r0.height()
+        val fills = aspect <= 0f || kotlin.math.abs(aspect / box - 1f) < 0.02f
+        if (!fills) {
+            val videoAspect = aspect
+            r = if (videoAspect > box) {
+                val h = r0.width() / videoAspect
+                RectF(r0.left, r0.centerY() - h / 2, r0.right, r0.centerY() + h / 2)
+            } else {
+                val w = r0.height() * videoAspect
+                RectF(r0.centerX() - w / 2, r0.top, r0.centerX() + w / 2, r0.bottom)
+            }
+        }
+        val lp = v.layoutParams
         if (lp.width != r.width().toInt() || lp.height != r.height().toInt()) {
             lp.width = r.width().toInt(); lp.height = r.height().toInt()
-            video.layoutParams = lp
+            v.layoutParams = lp
         }
-        video.translationX = r.left
-        video.translationY = r.top
-        video.alpha = 1f
+        v.translationX = r.left
+        v.translationY = r.top
+        show(v)
+        if (fills) {
+            fadeOut(movieBack)
+            handler.removeCallbacks(blurTick)
+        } else {
+            val bp = movieBack.layoutParams
+            if (bp.width != r0.width().toInt() || bp.height != r0.height().toInt()) {
+                bp.width = r0.width().toInt(); bp.height = r0.height().toInt()
+                movieBack.layoutParams = bp
+            }
+            movieBack.translationX = r0.left
+            movieBack.translationY = r0.top
+            // The first blurred frame is taken once the movie has been laid out at its new size.
+            if (movieBack.alpha == 0f || movieBack.drawable == null) movieBack.setImageDrawable(null)
+            show(movieBack)
+            handler.removeCallbacks(blurTick)
+            handler.postDelayed(blurTick, 50)
+        }
     }
 
     companion object {
+        private const val MOVIE_FADE_MS = 200L
+        /** How often the blurred bars beside a movie follow it. */
+        private const val BLUR_FRAME_MS = 80L
         private const val REQ_FOLDER = 1
         private const val REQ_SAVES = 2
         private const val REQ_ASSETS = 3
+        private const val REQ_MEDIA = 4
+        private const val REQ_MUSIC = 5
+        private const val REQ_SOUND = 6
+        private const val REQ_BACKGROUND = 7
 
         // Measured from a real PSP: after the boot veil lifts, the clock appears, then the menu.
         private const val CLOCK_AFTER_BOOT_MS = 2750L
         private const val MENU_AFTER_BOOT_MS = 3450L
+        /** Black held before the power-on sequence begins. */
+        private const val BOOT_HOLD_MS = 600L
+        private const val BUBBLES_AFTER_START_MS = 6000L
 
         /** Resuming this soon after starting a game may be PPSSPP handing over, not the user coming back. */
         private const val LAUNCH_SETTLE_MS = 15_000L

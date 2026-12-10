@@ -20,6 +20,8 @@
         </intent>
     </queries>
 
+    <!-- Fetches PS1 and PS2 covers and screenshots when Game Pictures is set to Download. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Game › Android Apps lists every app on the device, not only the ones Android shows by default. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- Keeps the screen black over PPSSPP while it loads a game (only once the user allows it). -->
@@ -41,11 +43,10 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="false"
-            android:screenOrientation="sensorLandscape"
-            android:showWhenLocked="true">
-            <!-- showWhenLocked here, not only in code, so even the black starting window covers the
-                 lock screen at power-on. Not directBootAware: at power-on Android would then see a
-                 different set of home apps before the unlock and drop the user's default home choice. -->
+            android:screenOrientation="sensorLandscape">
+            <!-- Never shown over the lock screen: the menu only opens once the device is unlocked.
+                 Not directBootAware: at power-on Android would then see a different set of home apps
+                 before the unlock and drop the user's default home choice. -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

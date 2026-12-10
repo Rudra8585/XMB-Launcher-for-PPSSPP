@@ -41,6 +41,9 @@ jobs:
           XMB_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           XMB_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           XMB_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # ScreenScraper's developer credentials; without them the app's ScreenScraper scraping is off.
+          XMB_SS_DEV_ID: ${{ secrets.XMB_SS_DEV_ID }}
+          XMB_SS_DEV_PASSWORD: ${{ secrets.XMB_SS_DEV_PASSWORD }}
           XMB_VERSION_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('dev-{0}', github.run_number) }}
         run: |
           # Version codes start at 100, above the ones used by local test builds, so a release can

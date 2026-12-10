@@ -10,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -45,6 +46,12 @@ class XItem(
     val choiceSwatch: ((String) -> Int)? = null,
     /** Draw the icon as it is (app bubbles), without the XMB's metallic shading. */
     val plainIcon: Boolean = false,
+    /** In a game list: shown as the item's 144×80 icon, like a game's (a picture to choose from). */
+    val picture: Bitmap? = null,
+    /** Called when the cursor stops on the item. */
+    val onFocus: (() -> Unit)? = null,
+    /** The △ options panel for an item that isn't a game (a console in the Game menu). */
+    val options: (() -> List<XOption>)? = null,
 )
 
 class XLevel(
@@ -53,7 +60,10 @@ class XLevel(
     val gameList: Boolean = false,
 )
 
-class XCategory(val title: String, val icon: Bitmap, val items: List<XItem>) {
+/** A slider in a dialog (see [XmbView.showSliders]): [value] 0..1 over a bar coloured by [gradient]. */
+class XSlider(val label: String, var value: Float, val gradient: (Float) -> Int)
+
+class XCategory(val title: String, val icon: Bitmap, var items: List<XItem>) {
     var sel = 0
     var anim = 0f
 }
@@ -101,9 +111,43 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     private var popup: Popup? = null
     private var popupAnim = 0f
 
-    private class Dialog(val message: String, val buttons: List<String>, val onButton: (Int) -> Unit) {
+    /**
+     * Reorder mode: the selected entry is lifted off its list and carried up or down by the cursor while
+     * the others slide out of its way. [list] is the working order; [pos] each entry's animated place.
+     */
+    private class Reorder(
+        val sub: Any?, val cat: Int, val list: MutableList<XItem>,
+        val canMove: (XItem) -> Boolean, val done: (List<XItem>) -> Unit,
+    ) {
+        val pos = HashMap<XItem, Float>()
+        /** Each entry's speed, in places per second: they glide with eased starts and stops. */
+        val vel = HashMap<XItem, Float>()
+        var lift = 0f
+    }
+
+    private var reorder: Reorder? = null
+    /** The entry just put down (by game or title, as the list is rebuilt), settling back from [dropLift]. */
+    private var dropKey: String? = null
+    private var dropLift = 0f
+    private fun keyOf(item: XItem) = item.game?.id ?: item.title
+    private val startTime = System.nanoTime()
+
+    private class Dialog(
+        val message: String, val buttons: List<String>, val onButton: (Int) -> Unit,
+        val sliders: List<XSlider> = emptyList(), val onChange: () -> Unit = {},
+    ) {
         var sel = 0
         val hit = ArrayList<RectF>()
+        /** The focused row: a slider, or [sliders].size for the buttons. */
+        var row = 0
+        val bars = ArrayList<RectF>()
+        val onButtons get() = row >= sliders.size
+
+        fun slide(i: Int, v: Float) {
+            val sl = sliders.getOrNull(i) ?: return
+            val n = v.coerceIn(0f, 1f)
+            if (n != sl.value) { sl.value = n; onChange() }
+        }
     }
 
     private var dialog: Dialog? = null
@@ -116,6 +160,8 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     private var picTarget = 0f
 
     private var focusedGame: Game? = null
+    private var focusedItem: XItem? = null
+    private val pictureTiles = HashMap<Bitmap, Bitmap>()
     private var focusSince = 0L
     private var lastIconRect: RectF? = null
     private var lastFrame = 0L
@@ -134,6 +180,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         setShadowLayer(2.5f, 0f, 0.8f, 0x99000000.toInt())
     }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val clockFmt12 = SimpleDateFormat("M/d h:mm a", Locale.US)
     private val clockFmt24 = SimpleDateFormat("M/d H:mm", Locale.US)
     var clock24 = true
@@ -143,6 +190,16 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        // Android's own focus tint would lay a white film over the whole menu after D-pad use.
+        defaultFocusHighlightEnabled = false
+    }
+
+    /** The top bar (clock, battery) drawn on another full-screen view, such as the bubble tabs. */
+    fun drawStatusBar(c: Canvas) {
+        c.save()
+        c.scale(s, s)
+        drawClock(c)
+        c.restore()
     }
 
     // ---------------------------------------------------------------- public API
@@ -174,6 +231,16 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         invalidate()
     }
 
+    /**
+     * A dialog of sliders over OK and Cancel: Up and Down pick a slider, Left and Right (or a drag) move
+     * it, calling [onChange] as it goes; ○ or OK gives 0 to [onButton], × or Cancel gives 1.
+     */
+    fun showSliders(message: String, sliders: List<XSlider>, onChange: () -> Unit, onButton: (Int) -> Unit) {
+        dialog = Dialog(message, listOf("OK", "Cancel"), onButton, sliders, onChange)
+        updateFocus()
+        invalidate()
+    }
+
     fun closeDialog() {
         dialog = null
         updateFocus()
@@ -181,6 +248,10 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     }
 
     val hasDialog get() = dialog != null
+    /** The options panel (or a dialog) is open: only it takes touches. */
+    val hasPopup get() = popup != null || dialog != null
+    /** Performance Mode: the breathing halo is redrawn less often. */
+    var lowPower = false
 
     // Menu (icons, lists, game art) and clock opacity, so boot and game boot can fade them separately.
     private var menuAlpha = 1f
@@ -212,6 +283,63 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         invalidate()
     }
 
+    /**
+     * Lifts the selected entry so Up and Down carry it to a new place (only past entries [canMove]
+     * allows); ○, ×, △ or a tap puts it down and hands [done] the new order.
+     */
+    fun startReorder(canMove: (XItem) -> Boolean = { true }, done: (List<XItem>) -> Unit) {
+        if (dialog != null || popup != null) return
+        val list = items().toMutableList()
+        val item = list.getOrNull(selectedIndex()) ?: return
+        if (!canMove(item)) return
+        reorder = Reorder(sub, cat, list, canMove, done).also { r -> list.forEachIndexed { i, it -> r.pos[it] = i.toFloat() } }
+        host.sfx(Sfx.Id.OK)
+        updateFocus() // the game's movie, music and backdrop fade while it is carried
+        invalidate()
+    }
+
+    val reordering get() = reorder != null
+
+    private fun finishReorder() {
+        val r = reorder ?: return
+        reorder = null
+        r.list.getOrNull(selectedIndex())?.let { dropKey = keyOf(it); dropLift = r.lift }
+        host.sfx(Sfx.Id.OK)
+        r.done(r.list.toList())
+        updateFocus()
+        invalidate()
+    }
+
+    private fun reorderMove(dy: Int) {
+        val r = reorder ?: return
+        val i = selectedIndex()
+        val j = i + dy
+        if (j !in r.list.indices || !r.canMove(r.list[j])) return
+        java.util.Collections.swap(r.list, i, j)
+        setSelected(j)
+        host.sfx(if (dy < 0) Sfx.Id.UP else Sfx.Id.DOWN)
+        invalidate()
+    }
+
+    /** The entry being carried, and how far it is lifted (0..1). */
+    private fun lifted(item: XItem): Float = reorder?.let { r -> if (r.list.getOrNull(selectedIndex()) === item) r.lift else 0f }
+        ?: if (dropLift > 0f && dropKey == keyOf(item)) dropLift else 0f
+
+    /** Where [item] (at [j]) is drawn: its sliding place while reordering. */
+    private fun placeOf(item: XItem, j: Int): Float = reorder?.pos?.get(item) ?: j.toFloat()
+
+    /** Draws [draw] raised, slightly enlarged about ([px], [py]) and bobbing, for the carried entry. */
+    private inline fun withLift(c: Canvas, lift: Float, px: Float, py: Float, draw: (Float) -> Unit) {
+        if (lift <= 0f) { draw(0f); return }
+        val t = (System.nanoTime() - startTime) / 1e9f
+        val dy = -5f * lift + kotlin.math.sin(t * 2.6f) * 1.6f * lift
+        c.save()
+        val k = 1f + 0.07f * lift
+        c.scale(k, k, px, py + dy)
+        draw(dy)
+        c.restore()
+    }
+
     /** Leaves any sub level, e.g. when the game folder changes. */
     fun popToRoot() {
         sub = null
@@ -222,7 +350,10 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
     // ---------------------------------------------------------------- navigation
 
-    private fun items(): List<XItem> = sub?.level?.items?.invoke() ?: cats.getOrNull(cat)?.items ?: emptyList()
+    private fun items(): List<XItem> {
+        reorder?.let { r -> if (r.sub === sub && (sub != null || r.cat == cat)) return r.list }
+        return sub?.level?.items?.invoke() ?: cats.getOrNull(cat)?.items ?: emptyList()
+    }
 
     private fun selectedIndex() = sub?.sel ?: cats.getOrNull(cat)?.sel ?: 0
 
@@ -278,6 +409,15 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         ) { i -> item.onChoose?.invoke(choices[i].first) }
     }
 
+    /** Steps back out of the open level, as Back does, after a choice was made in it. */
+    fun closeLevel() {
+        val sb = sub ?: return
+        sub = sb.back
+        sub?.let { subShown = it }
+        updateFocus()
+        invalidate()
+    }
+
     private fun back() {
         when {
             dialog != null -> { dialog!!.let { d -> d.onButton(d.buttons.size - 1) } }
@@ -298,6 +438,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         val item = items().getOrNull(selectedIndex()) ?: return
         when {
             item.game != null -> showOptions(host.gameOptions(item.game))
+            item.options != null -> showOptions(item.options.invoke())
             item.choices != null -> openChoices(item)
         }
         invalidate()
@@ -314,44 +455,67 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
     private fun updateFocus() {
         val s = sub
-        val game = if (s != null && popup == null && dialog == null) s.level.items().getOrNull(s.sel)?.game else null
+        val item = if (s != null && popup == null && dialog == null && reorder == null) s.level.items().getOrNull(s.sel) else null
+        val game = item?.game
         if (game !== focusedGame) {
             focusedGame = game
             focusSince = System.nanoTime()
             host.onGameFocus(game)
+        }
+        // After the game: leaving a game clears its backdrop, which must not undo a picture's own.
+        if (item !== focusedItem) {
+            val was = focusedItem
+            focusedItem = item
+            focusSince = System.nanoTime()
+            item?.onFocus?.invoke()
+            // Leaving pictures that showed themselves as the backdrop: the backdrop goes with them.
+            if (item?.onFocus == null && was?.onFocus != null) showPics(null, null)
         }
     }
 
     // ---------------------------------------------------------------- input
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (reorder != null) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> reorderMove(-1)
+                KeyEvent.KEYCODE_DPAD_DOWN -> reorderMove(1)
+                KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE,
+                KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_MENU -> finishReorder()
+                else -> {}
+            }
+            return true
+        }
         val d = dialog
         val p = popup
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP -> when {
-                d != null -> {}
+                d != null -> if (d.sliders.isNotEmpty() && d.row > 0) { d.row--; host.sfx(Sfx.Id.UP) }
                 p != null -> { p.sel = max(0, p.sel - 1); host.sfx(Sfx.Id.UP) }
                 else -> move(-1)
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> when {
-                d != null -> {}
+                d != null -> if (d.sliders.isNotEmpty() && d.row < d.sliders.size) { d.row++; host.sfx(Sfx.Id.DOWN) }
                 p != null -> { p.sel = min(p.entries.size - 1, p.sel + 1); host.sfx(Sfx.Id.DOWN) }
                 else -> move(1)
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> when {
+                d != null && !d.onButtons -> d.slide(d.row, d.sliders[d.row].value - sliderStep(event))
                 d != null -> { d.sel = max(0, d.sel - 1); host.sfx(Sfx.Id.UP) }
                 p != null -> {}
                 sub != null -> back()
                 else -> moveCategory(-1)
             }
             KeyEvent.KEYCODE_DPAD_RIGHT -> when {
+                d != null && !d.onButtons -> d.slide(d.row, d.sliders[d.row].value + sliderStep(event))
                 d != null -> { d.sel = min(d.buttons.size - 1, d.sel + 1); host.sfx(Sfx.Id.DOWN) }
                 p != null -> {}
                 else -> moveCategory(1)
             }
             KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_SPACE -> when {
-                d != null -> d.onButton(d.sel)
+                d != null -> d.onButton(if (d.onButtons) d.sel else 0)
                 p != null -> popupPick()
                 else -> confirm()
             }
@@ -367,8 +531,33 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         return true
     }
 
+    /** Held keys speed up after a moment, so a slider crosses its bar in about two seconds. */
+    private fun sliderStep(e: KeyEvent) = if (e.repeatCount > 6) 0.025f else 1f / 120f
+
+    /** A finger on a slider's bar sets it straight away. */
+    private fun touchSlider(d: Dialog, x: Float, y: Float): Boolean {
+        d.bars.forEachIndexed { i, r ->
+            if (y in r.top - 10f..r.bottom + 10f && x in r.left - 12f..r.right + 12f) {
+                d.row = i
+                d.slide(i, (x - r.left) / r.width())
+                invalidate()
+                return true
+            }
+        }
+        return false
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        dialog?.takeIf { it.sliders.isNotEmpty() }?.let { d ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
+                if (touchSlider(d, event.x / s, event.y / s)) return true
+            }
+        }
+        if (reorder != null) {
+            if (event.actionMasked == MotionEvent.ACTION_UP) finishReorder() // a tap puts the entry down
+            return true
+        }
         gestures.onTouchEvent(event)
         return true
     }
@@ -385,6 +574,8 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             if (dialog != null) return true
+            // With the options panel open, only a drag that starts on it moves it; nothing else moves.
+            if (popup != null && (e1 == null || e1.x / s < vw - POPUP_W)) return true
             accX += dx; accY += dy
             if (axis == 0 && (abs(accX) > 12 * s || abs(accY) > 12 * s)) axis = if (abs(accX) > abs(accY)) 1 else 2
             val p = popup
@@ -422,11 +613,14 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
     private fun tap(x: Float, y: Float) {
         dialog?.let { d ->
+            if (touchSlider(d, x, y)) return
             d.hit.forEachIndexed { i, r -> if (r.contains(x, y)) { d.sel = i; d.onButton(i); return } }
             return
         }
         popup?.let { p ->
-            if (x < vw - POPUP_W) { back(); return }
+            // A tap on the left half of the screen closes the panel, like Back; between it and the panel, nothing.
+            if (x < vw / 2) { back(); return }
+            if (x < vw - POPUP_W) return
             val i = kotlin.math.floor((y - popupTop(p)) / POPUP_ROW + 0.5f).toInt()
             if (i in p.entries.indices) {
                 p.sel = i
@@ -495,6 +689,26 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         return if (abs(target - n) < 0.002f) target else n
     }
 
+    /**
+     * Moves a reordered entry towards its place [to] on a critically damped spring: it eases out of
+     * rest and settles without overshoot, so neighbours glide aside instead of jumping into motion.
+     */
+    private fun spring(r: Reorder, item: XItem, to: Float, dt: Float) {
+        var x = r.pos[item] ?: to
+        var v = r.vel[item] ?: 0f
+        // Small steps keep the spring steady on slow frames.
+        val steps = kotlin.math.ceil(dt / 0.008f).toInt().coerceAtLeast(1)
+        val h = dt / steps
+        repeat(steps) {
+            val a = SPRING_W * SPRING_W * (to - x) - 2f * SPRING_W * v
+            v += a * h
+            x += v * h
+        }
+        if (abs(to - x) < 0.002f && abs(v) < 0.02f) { x = to; v = 0f }
+        r.pos[item] = x
+        r.vel[item] = v
+    }
+
     override fun onDraw(canvas: Canvas) {
         val now = System.nanoTime()
         val dt = if (lastFrame == 0L) 0.016f else min(0.05f, (now - lastFrame) / 1e9f)
@@ -506,6 +720,11 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         catAnim = approach(catAnim, cat.toFloat(), dt)
         cats.forEach { it.anim = approach(it.anim, it.sel.toFloat(), dt) }
         sub?.let { it.anim = approach(it.anim, it.sel.toFloat(), dt) }
+        reorder?.let { r ->
+            r.lift = approach(r.lift, 1f, dt, 9f)
+            r.list.forEachIndexed { i, it -> spring(r, it, i.toFloat(), dt) }
+        }
+        if (dropLift > 0f) dropLift = approach(dropLift, 0f, dt, 10f)
         depth = approach(depth, if (sub != null) 1f else 0f, dt, 9f)
         if (sub == null && depth == 0f) subShown = null
         popupAnim = approach(popupAnim, if (popup != null) 1f else 0f, dt, 14f)
@@ -518,6 +737,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
         glowing = false
         fading = false
+        marquee = false
         canvas.save()
         canvas.scale(s, s)
         if (menuAlpha > 0f) {
@@ -541,14 +761,14 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         // Keep animating while anything moves; the clock and waves don't need this view to redraw often.
         when {
             isAnimating() -> postInvalidateOnAnimation()
-            glowing -> postInvalidateDelayed(GLOW_FRAME_MS) // the breathing halo is smooth at 30 fps
+            glowing -> postInvalidateDelayed(if (lowPower) GLOW_FRAME_MS * 2 else GLOW_FRAME_MS) // the breathing halo is smooth at 30 fps
             charging && clockAlpha > 0f -> postInvalidateDelayed(CHARGE_FRAME_MS) // the filling battery
             else -> postInvalidateDelayed(1000) // the clock
         }
     }
 
     private fun isAnimating(): Boolean {
-        if (fading) return true
+        if (fading || marquee || reorder != null || dropLift > 0f) return true
         if (catAnim != cat.toFloat() || popupAnim != (if (popup != null) 1f else 0f)) return true
         if (dialogAnim != (if (dialog != null) 1f else 0f) || picAlpha != picTarget) return true
         if (menuAlpha != menuTarget || clockAlpha != clockTarget) return true
@@ -558,13 +778,46 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         return sub?.let { it.anim != it.sel.toFloat() } ?: false
     }
 
+    /**
+     * The middle part of [b] with the [aspect] (width / height) it is drawn at; null (all of it) when
+     * it already has about that shape, as PSP icons do: cropping them by a rounded pixel that changes
+     * while the icon grows made them shake.
+     */
+    private fun cropTo(b: Bitmap, aspect: Float): Rect? {
+        val w = b.width
+        val h = b.height
+        if (abs(w.toFloat() / h / aspect - 1f) < 0.02f) return null
+        return if (w.toFloat() / h > aspect) {
+            val cw = (h * aspect).toInt()
+            Rect((w - cw) / 2, 0, (w + cw) / 2, h)
+        } else {
+            val ch = (w / aspect).toInt()
+            Rect(0, (h - ch) / 2, w, (h + ch) / 2)
+        }
+    }
+
+    /** Forgets loaded game icons, after one was changed. */
+    fun clearIconCache() {
+        iconCache.clear()
+        invalidate()
+    }
+
+    /**
+     * Forgets the icons of games whose pictures are fetched while the list is up (PS1, PS2), so new
+     * ones show; PSP icons come off the disc once and stay.
+     */
+    fun forgetIcons(idPrefix: String) {
+        iconCache.keys.removeAll { it.startsWith(idPrefix) }
+        invalidate()
+    }
+
     private fun drawPics(c: Canvas) {
         if (picAlpha <= 0f) return
         val a = (picAlpha * 255).toInt()
         pic1?.let { b ->
-            // Fill the whole screen, as the PSP does; nothing is cropped.
+            // Fill the whole screen, as the PSP does; pictures of another shape are cropped, not stretched.
             bmpPaint.alpha = a
-            c.drawBitmap(b, null, RectF(0f, 0f, vw, SCREEN_H), bmpPaint)
+            c.drawBitmap(b, cropTo(b, vw / SCREEN_H), RectF(0f, 0f, vw, SCREEN_H), bmpPaint)
         }
         pic0?.let { b ->
             bmpPaint.alpha = a
@@ -589,11 +842,13 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             val catFade = 1f - abs(rel)
             val category = cats[i]
             val x = colX + rel * CAT_SP + shift
-            for (j in category.items.indices) {
-                val r = j - category.anim
+            val list = reorder?.takeIf { it.sub == null && it.cat == i }?.list ?: category.items
+            for (j in list.indices) {
+                val item = list[j]
+                val r = placeOf(item, j) - category.anim
                 val y = itemY(r, false)
                 if (y < -40 || y > SCREEN_H + 40) continue
-                drawItem(c, category.items[j], x, y, r, catFade * fade)
+                withLift(c, lifted(item), x, y) { dy -> drawItem(c, item, x, y + dy, r, catFade * fade) }
             }
         }
 
@@ -631,7 +886,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     private val arrow = android.graphics.Path()
 
     private fun drawSub(c: Canvas, sub: Sub) {
-        val list = sub.level.items()
+        val list = reorder?.takeIf { it.sub === sub }?.list ?: sub.level.items()
         val slide = (1f - depth) * 50f
         val x = (if (sub.level.gameList) SUB_LEFT else SUB_ITEM_X) + slide
         val alpha = depth
@@ -643,10 +898,14 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             return
         }
         for (j in list.indices) {
-            val r = j - sub.anim
+            val item = list[j]
+            val r = placeOf(item, j) - sub.anim
             val y = itemY(r, sub.level.gameList)
             if (y < -60 || y > SCREEN_H + 60) continue
-            if (sub.level.gameList) drawGame(c, list[j], x, y, r, alpha) else drawItem(c, list[j], x, y, r, alpha)
+            val px = if (sub.level.gameList) x + 72f else x
+            withLift(c, lifted(item), px, y) { dy ->
+                if (sub.level.gameList) drawGame(c, item, x, y + dy, r, alpha) else drawItem(c, item, x, y + dy, r, alpha)
+            }
         }
     }
 
@@ -654,7 +913,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         val f = (1f - abs(rel)).coerceIn(0f, 1f)
         val size = lerp(29f, 34f, f)
         item.icon?.let {
-            if (f > 0.5f) drawIconGlow(c, it, x, y, size, alpha * (f - 0.5f) * 2f)
+            drawIconGlow(c, it, x, y, size, alpha * glowIn(f))
             drawIcon(c, it, x, y, size, alpha * lerp(0.8f, 1f, f), item.plainIcon)
         }
         val ta = alpha * lerp(0.82f, 1f, f)
@@ -674,7 +933,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             c.drawRect(tx, y - 1.6f, vw - 12f, y - 0.9f, fill)
             text.textSize = 12.5f
             textAlpha((ta * f * 255).toInt())
-            c.drawText(ellipsize(subtitle, vw - tx - 20f), tx, y + 13f, text)
+            drawDetail(c, item, subtitle, tx, y + 13f, vw - tx - 20f)
         }
         item.value?.invoke()?.let { v ->
             text.textSize = 12f
@@ -693,18 +952,19 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         val h = w * 80f / 144f
         val cx = x + 72f // unselected icons line up on the centre of the selected box
         val rect = RectF(cx - w / 2, y - h / 2, cx + w / 2, y + h / 2)
-        val bmp = item.game?.let { gameIcon(it) }
-        if (f > 0.5f) drawRectGlow(c, rect, alpha * (f - 0.5f) * 2f)
+        val bmp = item.game?.let { gameIcon(it) } ?: item.picture?.let { p -> pictureTiles.getOrPut(p) { tile(p) } }
+        drawRectGlow(c, rect, alpha * glowIn(f))
         bmpPaint.alpha = (alpha * 255).toInt()
         if (bmp != null) {
-            c.drawBitmap(bmp, null, rect, bmpPaint)
+            // Every icon takes the PSP's 144×80 shape: other pictures are cropped to it, at full quality.
+            c.drawBitmap(bmp, cropTo(bmp, rect.width() / rect.height()), rect, bmpPaint)
         } else {
             // No ICON0: the PSP shows a plain icon for the content type.
             item.icon?.let { drawIcon(c, it, rect.centerX(), rect.centerY(), h * 0.9f, alpha) }
         }
         bmpPaint.alpha = 255
         // Only the hovered entry is named, a second after the cursor stops on it.
-        if (item.game == null || item.game !== focusedGame) return
+        if (if (item.game != null) item.game !== focusedGame else item !== focusedItem || item.picture == null) return
         val since = (System.nanoTime() - focusSince) / 1e9f
         var ta = alpha * ((since - TITLE_DELAY) / 0.35f).coerceIn(0f, 1f)
         if (since < TITLE_DELAY + 0.4f) fading = true // keep redrawing until the fade is done
@@ -715,7 +975,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         text.textSize = 16f
         textAlpha((ta * 255).toInt())
         val tx = rect.right + 14f
-        val save = item.game.save
+        val save = item.game?.save
         if (save == null || save.saveTitle.isEmpty()) {
             c.drawText(ellipsize(item.title, vw - tx - 16f), tx, y + 5.5f, text)
         } else {
@@ -756,13 +1016,14 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     // The selected item's soft halo, gently breathing.
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        maskFilter = android.graphics.BlurMaskFilter(7f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+        maskFilter = android.graphics.BlurMaskFilter(GLOW_BLUR, android.graphics.BlurMaskFilter.Blur.NORMAL)
     }
     private val iconGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         color = Color.WHITE
-        maskFilter = android.graphics.BlurMaskFilter(7f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+        maskFilter = android.graphics.BlurMaskFilter(GLOW_BLUR, android.graphics.BlurMaskFilter.Blur.NORMAL)
     }
-    private val alphaCache = HashMap<Bitmap, Bitmap>()
+    private val glowMasks = HashMap<Bitmap, Bitmap>()
+    private val cutOut = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT) }
     private val glowBitmaps = HashMap<Any, Bitmap>()
     private val glowDraw = Paint(Paint.FILTER_BITMAP_FLAG)
     private var glowScale = 0f
@@ -786,38 +1047,155 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         }
     }
 
+    /** The breathing: a slow, gentle swell that never fades right out. */
     private fun glowStrength(): Float {
         val t = (System.nanoTime() % GLOW_PERIOD_NS) / 1e9f
-        return 0.62f + 0.38f * kotlin.math.sin(t * 2f * Math.PI.toFloat() / (GLOW_PERIOD_NS / 1e9f))
+        return 0.72f + 0.28f * kotlin.math.sin(t * 2f * Math.PI.toFloat() / (GLOW_PERIOD_NS / 1e9f))
+    }
+
+    /** How strongly the halo shows as an item moves into place: eased, so it fades in smoothly. */
+    private fun glowIn(f: Float): Float {
+        val t = ((f - 0.35f) / 0.65f).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 
     private fun drawRectGlow(c: Canvas, r: RectF, alpha: Float) {
         if (alpha <= 0.01f) return
         // Drawn for the full-size selected box and scaled with it while it grows.
-        val b = glowBitmap(RECT_GLOW, 151f, 87f) { cv, p -> cv.drawRoundRect(RectF(0f, 0f, 151f, 87f), 3f, 3f, p) }
+        val b = glowBitmap(RECT_GLOW, 154f, 90f) { cv, p -> cv.drawRoundRect(RectF(0f, 0f, 154f, 90f), 5f, 5f, p) }
         val k = r.width() / 144f
-        val pad = (3.5f + GLOW_PAD) * k
-        glowDraw.alpha = (alpha * glowStrength() * 255).toInt()
+        val pad = (5f + GLOW_PAD) * k
+        glowDraw.alpha = (alpha * glowStrength() * 215).toInt()
         c.drawBitmap(b, null, RectF(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad), glowDraw)
         glowing = true
     }
 
+    /**
+     * The icon's outer shape at low resolution, on a [SIL_BORDER]-cell margin: every hole inside it
+     * filled (only what light from outside can't reach counts), then grown by [grow] cells.
+     */
+    private fun silhouette(src: Bitmap, grow: Int): BooleanArray {
+        val m = SIL_SIZE
+        val n = m + 2 * SIL_BORDER
+        val small = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        Canvas(small).drawBitmap(src, null, RectF(SIL_BORDER.toFloat(), SIL_BORDER.toFloat(), (SIL_BORDER + m).toFloat(), (SIL_BORDER + m).toFloat()), Paint(Paint.FILTER_BITMAP_FLAG))
+        val px = IntArray(n * n)
+        small.getPixels(px, 0, n, 0, 0, n, n)
+        small.recycle()
+        val solid = BooleanArray(n * n) { (px[it] ushr 24) > 40 }
+        // Flood the outside in from the edges; whatever it doesn't reach is inside the outline.
+        val outside = BooleanArray(n * n)
+        val queue = ArrayDeque<Int>()
+        for (i in 0 until n) for (j in intArrayOf(i, (n - 1) * n + i, i * n, i * n + n - 1)) {
+            if (!solid[j] && !outside[j]) { outside[j] = true; queue.add(j) }
+        }
+        while (queue.isNotEmpty()) {
+            val j = queue.removeFirst()
+            val x = j % n; val y = j / n
+            for ((dx, dy) in DIRS) {
+                val nx = x + dx; val ny = y + dy
+                if (nx !in 0 until n || ny !in 0 until n) continue
+                val k = ny * n + nx
+                if (!solid[k] && !outside[k]) { outside[k] = true; queue.add(k) }
+            }
+        }
+        var inside = BooleanArray(n * n) { !outside[it] }
+        repeat(grow) {
+            val was = inside
+            inside = BooleanArray(n * n) { j ->
+                if (was[j]) return@BooleanArray true
+                val x = j % n; val y = j / n
+                for (dy in -1..1) for (dx in -1..1) {
+                    val nx = x + dx; val ny = y + dy
+                    if (nx in 0 until n && ny in 0 until n && was[ny * n + nx]) return@BooleanArray true
+                }
+                false
+            }
+        }
+        return inside
+    }
+
+    /** [mask] (n x n) blurred by three box passes of radius [r]: close to a Gaussian, and smooth. */
+    private fun blurred(mask: BooleanArray, n: Int, r: Int): FloatArray {
+        var a = FloatArray(n * n) { if (mask[it]) 1f else 0f }
+        repeat(3) {
+            for (horizontal in booleanArrayOf(true, false)) {
+                val b = FloatArray(n * n)
+                for (y in 0 until n) for (x in 0 until n) {
+                    var sum = 0f
+                    for (d in -r..r) {
+                        val xx = if (horizontal) x + d else x
+                        val yy = if (horizontal) y else y + d
+                        if (xx in 0 until n && yy in 0 until n) sum += a[yy * n + xx]
+                    }
+                    b[y * n + x] = sum / (2 * r + 1)
+                }
+                a = b
+            }
+        }
+        return a
+    }
+
+    /**
+     * The glow image for [src]: a soft white bloom that is brightest against the icon's edge and fades
+     * out a little way around it, following its outer shape only loosely; none shows through its
+     * holes. It covers the icon plus a [SIL_BORDER]-cell margin.
+     */
+    private fun glowImage(src: Bitmap): Bitmap {
+        val n = SIL_SIZE + 2 * SIL_BORDER
+        val haze = blurred(silhouette(src, 3), n, 3)
+        val band = blurred(silhouette(src, 1), n, 1)
+        val px = IntArray(n * n) { j ->
+            val v = (haze[j] * 0.5f + band[j] * 0.42f).coerceAtMost(1f)
+            ((v * 255).toInt() shl 24) or 0xFFFFFF
+        }
+        val field = Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888)
+        val size = n * 5
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val cv = Canvas(out)
+        val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
+        cv.drawBitmap(field, null, RectF(0f, 0f, size.toFloat(), size.toFloat()), smooth)
+        field.recycle()
+        // The icon and every hole inside it are cut out at full detail: traced at the glow's own
+        // resolution, so the light starts right at the icon's edge and none shows through its holes.
+        val cell = size.toFloat() / n
+        val iconRect = RectF(SIL_BORDER * cell, SIL_BORDER * cell, (SIL_BORDER + SIL_SIZE) * cell, (SIL_BORDER + SIL_SIZE) * cell)
+        val shape = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        Canvas(shape).drawBitmap(src, null, iconRect, Paint(Paint.FILTER_BITMAP_FLAG))
+        val hi = IntArray(size * size)
+        shape.getPixels(hi, 0, size, 0, 0, size, size)
+        shape.recycle()
+        val outside = BooleanArray(size * size)
+        val queue = ArrayDeque<Int>()
+        fun reach(j: Int) { if (!outside[j] && (hi[j] ushr 24) <= 60) { outside[j] = true; queue.add(j) } }
+        for (i in 0 until size) { reach(i); reach((size - 1) * size + i); reach(i * size); reach(i * size + size - 1) }
+        while (queue.isNotEmpty()) {
+            val j = queue.removeFirst()
+            val x = j % size; val y = j / size
+            if (x > 0) reach(j - 1)
+            if (x < size - 1) reach(j + 1)
+            if (y > 0) reach(j - size)
+            if (y < size - 1) reach(j + size)
+        }
+        val cut = Bitmap.createBitmap(IntArray(size * size) { if (outside[it]) 0 else Color.WHITE }, size, size, Bitmap.Config.ARGB_8888)
+        cv.drawBitmap(cut, 0f, 0f, cutOut)
+        cut.recycle()
+        // The icon's soft edge too, so no thin line of light is left along it.
+        val a = src.extractAlpha()
+        cv.drawBitmap(a, null, iconRect, Paint(cutOut).apply { isFilterBitmap = true })
+        a.recycle()
+        return out
+    }
+
+    /** The PSP's glow: a soft bloom behind the selected icon, gently breathing. */
     private fun drawIconGlow(c: Canvas, src: Bitmap, cx: Float, cy: Float, size: Float, alpha: Float) {
         if (alpha <= 0.01f) return
-        // Drawn for the selected icon size (34) and scaled with the icon while it grows.
-        val full = 34f / max(src.width, src.height) * 1.08f
-        val fw = src.width * full
-        val fh = src.height * full
-        val b = glowBitmap(src, fw, fh) { cv, _ ->
-            val mask = alphaCache.getOrPut(src) { src.extractAlpha() }
-            val p = Paint(iconGlowPaint).apply { setAlpha(255) }
-            val r = RectF(0f, 0f, fw, fh)
-            cv.drawBitmap(mask, null, r, p)
-            cv.drawBitmap(mask, null, r, p) // twice: a solid halo, not a faint haze
-        }
-        val k = size / 34f
-        val w = (fw + 2 * GLOW_PAD) * k
-        val h = (fh + 2 * GLOW_PAD) * k
+        val b = glowMasks.getOrPut(src) { glowImage(src) }
+        // The icon is drawn [size] across at its longer side; the glow covers that plus its margin.
+        val k = size / max(src.width, src.height)
+        val span = (SIL_SIZE + 2f * SIL_BORDER) / SIL_SIZE
+        val w = src.width * k * span
+        val h = src.height * k * span
         glowDraw.alpha = (alpha * glowStrength() * 255).toInt()
         c.drawBitmap(b, null, RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), glowDraw)
         glowing = true
@@ -840,8 +1218,8 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     /** The PSP's "△ Options" hint, shown while the selected entry has an options menu. */
     private fun drawOptionsHint(c: Canvas) {
         val item = items().getOrNull(selectedIndex()) ?: return
-        val has = item.game != null || item.choices != null
-        val a = (if (has && popup == null && dialog == null) 1f else 0f) * menuAlpha
+        val has = item.game != null || item.choices != null || item.options != null
+        val a = (if (has && popup == null && dialog == null && reorder == null) 1f else 0f) * menuAlpha
         if (a <= 0f) return
         text.textSize = 11f
         text.textAlign = Paint.Align.LEFT
@@ -949,12 +1327,42 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         return now >= FAST_CHARGE_MICROAMPS
     }
 
+    private var detailFor: Any? = null
+    private var detailSince = 0L
+
+    /** A focused item's detail line; too long to fit, it scrolls through like a long option name. */
+    private fun drawDetail(c: Canvas, item: XItem, s: String, x: Float, baseline: Float, room: Float) {
+        val full = text.measureText(s)
+        if (full <= room) { c.drawText(s, x, baseline, text); return }
+        if (detailFor !== item) { detailFor = item; detailSince = System.nanoTime() }
+        val t = (System.nanoTime() - detailSince) / 1e9f
+        val travel = full - room
+        val run = travel / MARQUEE_SPEED
+        val phase = t % (MARQUEE_WAIT * 2 + run)
+        val off = when {
+            phase < MARQUEE_WAIT -> 0f
+            phase < MARQUEE_WAIT + run -> (phase - MARQUEE_WAIT) * MARQUEE_SPEED
+            else -> travel
+        }
+        c.save()
+        c.clipRect(x, baseline - 12f, x + room, baseline + 5f)
+        c.drawText(s, x - off, baseline, text)
+        c.restore()
+        marquee = true
+    }
+
+    private var marqueeRow = -1
+    private var marqueeFor: Any? = null
+    private var marqueeSince = 0L
+    private var marquee = false // a long option name is scrolling
+
     private fun drawPopup(c: Canvas) {
         val p = popup
         val a = popupAnim
         val left = vw - POPUP_W * a
-        fill.shader = LinearGradient(left, 0f, left + 40f, 0f, 0x00000000, 0xB0000000.toInt(), Shader.TileMode.CLAMP)
-        c.drawRect(left, 0f, vw, SCREEN_H, fill)
+        // Eased, not linear: a straight ramp ends in a visible edge where it meets the solid dark.
+        fill.shader = LinearGradient(left - 24f, 0f, left + 56f, 0f, EDGE_COLORS, EDGE_STOPS, Shader.TileMode.CLAMP)
+        c.drawRect(left - 24f, 0f, vw, SCREEN_H, fill)
         fill.shader = null
         if (p == null) return
         val top = popupTop(p)
@@ -962,8 +1370,9 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             val y = top + i * POPUP_ROW
             if (y < 6f || y > SCREEN_H - 2f) continue
             if (i == p.sel) {
-                fill.color = 0x30FFFFFF
-                c.drawRect(left + 14f, y - 11f, vw, y + 11f, fill)
+                fill.shader = LinearGradient(left + 4f, 0f, left + 34f, 0f, 0x00FFFFFF, 0x30FFFFFF, Shader.TileMode.CLAMP)
+                c.drawRect(left + 4f, y - 11f, vw, y + 11f, fill)
+                fill.shader = null
             }
             text.textAlign = Paint.Align.LEFT
             text.textSize = 13f
@@ -971,7 +1380,28 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             var tx = left + 34f
             p.swatches?.getOrNull(i)?.let { drawSwatch(c, it, tx + 5f, y + 0.5f, rowAlpha); tx += 16f }
             textAlpha((rowAlpha * 255).toInt())
-            c.drawText(ellipsize(p.entries[i], vw - tx - 16f), tx, y + 5f, text)
+            val room = vw - tx - 16f
+            val full = text.measureText(p.entries[i])
+            if (i == p.sel && full > room) {
+                if (marqueeRow != i || marqueeFor !== p) { marqueeRow = i; marqueeFor = p; marqueeSince = System.nanoTime() }
+                val t = (System.nanoTime() - marqueeSince) / 1e9f
+                val travel = full - room
+                val run = travel / MARQUEE_SPEED
+                // Rest, scroll to the end, rest, jump back.
+                val phase = t % (MARQUEE_WAIT * 2 + run)
+                val off = when {
+                    phase < MARQUEE_WAIT -> 0f
+                    phase < MARQUEE_WAIT + run -> (phase - MARQUEE_WAIT) * MARQUEE_SPEED
+                    else -> travel
+                }
+                c.save()
+                c.clipRect(tx, y - 12f, tx + room, y + 12f)
+                c.drawText(p.entries[i], tx - off, y + 5f, text)
+                c.restore()
+                marquee = true
+            } else {
+                c.drawText(ellipsize(p.entries[i], room), tx, y + 5f, text)
+            }
             if (i == p.checked) {
                 fill.color = Color.WHITE
                 fill.alpha = (a * 255).toInt()
@@ -984,7 +1414,8 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         val d = dialog
         val a = dialogAnim
         fill.color = Color.BLACK
-        fill.alpha = (a * 150).toInt()
+        // Sliders sit where menu text is, so the menu behind them is dimmed further.
+        fill.alpha = (a * (if (d != null && d.sliders.isNotEmpty()) 215 else 150)).toInt()
         c.drawRect(0f, 0f, vw, SCREEN_H, fill)
         fill.color = Color.WHITE
         fill.alpha = (a * 200).toInt()
@@ -995,8 +1426,10 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         text.textSize = 13f
         textAlpha((a * 255).toInt())
         val lines = wrap(d.message, min(vw - 80f, 420f))
-        val top = 128f - (lines.size - 1) * 9f - (if (d.buttons.isEmpty()) 0f else 12f)
+        val top = if (d.sliders.isNotEmpty()) 88f - (lines.size - 1) * 9f
+            else 128f - (lines.size - 1) * 9f - (if (d.buttons.isEmpty()) 0f else 12f)
         lines.forEachIndexed { i, l -> c.drawText(l, vw / 2, top + i * 18f, text) }
+        drawSliders(c, d, a)
         d.hit.clear()
         val bw = 90f
         val total = d.buttons.size * bw + (d.buttons.size - 1) * 16f
@@ -1004,19 +1437,62 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         for ((i, label) in d.buttons.withIndex()) {
             val r = RectF(bx, 168f, bx + bw, 192f)
             d.hit += r
-            fill.color = if (i == d.sel) 0x55FFFFFF else 0x22FFFFFF
+            val on = i == d.sel && d.onButtons
+            fill.color = if (on) 0x55FFFFFF else 0x22FFFFFF
             c.drawRoundRect(r, 4f, 4f, fill)
-            textAlpha(((if (i == d.sel) 1f else 0.75f) * a * 255).toInt())
+            textAlpha(((if (on) 1f else 0.75f) * a * 255).toInt())
             c.drawText(label, r.centerX(), r.centerY() + 4.5f, text)
             bx += bw + 16f
         }
+    }
+
+    /** The dialog's sliders: a label, then a thin bar in its colours with a round knob; the focused one lit. */
+    private fun drawSliders(c: Canvas, d: Dialog, a: Float) {
+        d.bars.clear()
+        if (d.sliders.isEmpty()) return
+        val w = min(vw - 200f, 300f)
+        val left = vw / 2 - w / 2 + 36f
+        val right = left + w
+        d.sliders.forEachIndexed { i, sl ->
+            val y = 116f + i * 24f
+            val focused = d.row == i
+            text.textAlign = Paint.Align.RIGHT
+            text.textSize = 12f
+            textAlpha(((if (focused) 1f else 0.6f) * a * 255).toInt())
+            c.drawText(sl.label, left - 14f, y + 4.5f, text)
+            val bar = RectF(left, y - 3f, right, y + 3f)
+            d.bars += bar
+            // The bar, in small steps of its gradient.
+            val steps = 48
+            val sw = bar.width() / steps
+            for (k in 0 until steps) {
+                fill.color = sl.gradient((k + 0.5f) / steps)
+                fill.alpha = (a * 255).toInt()
+                c.drawRect(bar.left + k * sw, bar.top, bar.left + (k + 1) * sw + 0.6f, bar.bottom, fill)
+            }
+            fill.color = Color.WHITE
+            fill.alpha = ((if (focused) 0.9f else 0.35f) * a * 255).toInt()
+            stroke.color = Color.WHITE
+            stroke.strokeWidth = 1f
+            stroke.alpha = fill.alpha
+            c.drawRoundRect(bar, 3f, 3f, stroke)
+            val kx = bar.left + sl.value * bar.width()
+            fill.color = sl.gradient(sl.value)
+            fill.alpha = (a * 255).toInt()
+            c.drawCircle(kx, y, if (focused) 8f else 6.5f, fill)
+            stroke.alpha = ((if (focused) 1f else 0.6f) * a * 255).toInt()
+            stroke.strokeWidth = if (focused) 2f else 1.5f
+            c.drawCircle(kx, y, if (focused) 8f else 6.5f, stroke)
+        }
+        text.textAlign = Paint.Align.CENTER
+        text.textSize = 13f
     }
 
     /** Tells the host where the selected game's ICON0 sits, so the ICON1 video can cover it. */
     private fun reportIconRect() {
         val sb = sub
         var rect: RectF? = null
-        if (sb != null && sb.level.gameList && depth == 1f && sb.anim == sb.sel.toFloat() && popup == null && dialog == null && menuAlpha == 1f) {
+        if (sb != null && sb.level.gameList && depth == 1f && sb.anim == sb.sel.toFloat() && popup == null && dialog == null && reorder == null && menuAlpha == 1f) {
             rect = RectF(SUB_LEFT * s, (SEL_Y - 40f) * s, (SUB_LEFT + 144f) * s, (SEL_Y + 40f) * s)
         }
         if (rect != lastIconRect) {
@@ -1031,13 +1507,40 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         if (iconCache.containsKey(g.id)) return iconCache[g.id]
         iconCache[g.id] = null
         decoder.execute {
-            val b = g.icon0?.let { BitmapFactory.decodeFile(it.path) }
+            val b = g.icon0?.let { BitmapFactory.decodeFile(it.path) }?.let { tile(it) }
             post {
                 iconCache[g.id] = b
                 invalidate()
             }
         }
         return null
+    }
+
+    /**
+     * A picture of another shape made into a 144×80 icon without cutting anything off: the whole picture,
+     * as large as fits, over a soft blurred copy of itself that fills the rest. PSP icons pass through.
+     */
+    private fun tile(src: Bitmap): Bitmap {
+        val aspect = ICON_W / ICON_H
+        if (abs(src.width.toFloat() / src.height / aspect - 1f) < 0.02f) return src
+        val h = min(src.height, 360)
+        val w = (h * aspect).toInt()
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint(Paint.FILTER_BITMAP_FLAG)
+        // Blur by shrinking to a few pixels and stretching back; darkened so the picture stands out.
+        cropTo(src, aspect)?.let { r ->
+            val small = Bitmap.createBitmap(24, (24 / aspect).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            Canvas(small).drawBitmap(src, r, Rect(0, 0, small.width, small.height), p)
+            c.drawBitmap(small, null, Rect(0, 0, w, h), p)
+            small.recycle()
+            c.drawColor(0x66000000)
+        }
+        val k = min(w.toFloat() / src.width, h.toFloat() / src.height)
+        val dw = src.width * k
+        val dh = src.height * k
+        c.drawBitmap(src, null, RectF((w - dw) / 2, (h - dh) / 2, (w + dw) / 2, (h + dh) / 2), p)
+        return out
     }
 
     private fun ellipsize(s: String, maxW: Float): String {
@@ -1079,16 +1582,29 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         const val SUB_LEFT = 24f // left edge of a sub level's game icons
         const val SUB_ITEM_X = 50f // centre of a sub level's item icons
         const val POPUP_W = 170f
+        private const val ICON_W = 144f
+        private const val ICON_H = 80f
+        /** How long a long option name rests before scrolling, and how fast it scrolls (units per second). */
+        private const val MARQUEE_WAIT = 0.9f
+        private const val MARQUEE_SPEED = 28f
+        private val EDGE_STOPS = floatArrayOf(0f, 0.25f, 0.5f, 0.75f, 1f)
+        private val EDGE_COLORS = intArrayOf(0x00000000, 0x0E000000, 0x48000000, 0x8E000000.toInt(), 0xB0000000.toInt())
         const val POPUP_ROW = 26f
         const val TITLE_DELAY = 1f // seconds on a game before its title fades in
-        const val GLOW_PERIOD_NS = 1_300_000_000L
-        const val GLOW_FRAME_MS = 33L
+        const val GLOW_PERIOD_NS = 1_700_000_000L
+        const val GLOW_FRAME_MS = 22L
+        const val GLOW_BLUR = 12f
+        /** The reorder spring's angular frequency: about a quarter second to settle. */
+        private const val SPRING_W = 17f
+        const val SIL_SIZE = 40
+        const val SIL_BORDER = 12
+        private val DIRS = arrayOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)
         const val CHARGE_STEP_NS = 600_000_000L // one more bar every 0.6 s while charging
         const val CHARGE_FRAME_MS = 150L
         const val BATTERY_POLL_MS = 5_000L
         const val FAST_CHARGE_WATTS = 15.0
         const val FAST_CHARGE_MICROAMPS = 1_500_000L
-        const val GLOW_PAD = 21f // three blur radii: room for the halo to fade out
+        const val GLOW_PAD = 36f // three blur radii: room for the halo to fade out
         private val RECT_GLOW = Any()
     }
 }

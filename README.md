@@ -74,7 +74,7 @@ The app has its own original look: icons from [Material Symbols](https://fonts.g
 | What | File names |
 | --- | --- |
 | Font | any `.ttf` or `.otf` (a name containing `rodin` wins if there are several) |
-| Icons (`.png`) | `cat_settings`, `cat_photo`, `cat_music`, `cat_video`, `cat_game`, `cat_network`, `memstick`, `memstick_fill`, `theme`, `theme_wallpaper`, `sound`, `system_settings`, `game_sharing`, `network_update`, `psp`, `umd`, `remote_play`, `date_time`, `folder_music`, `folder_photo`, `browser`, `rss`, `home`, `android_apps` |
+| Icons (`.png`) | `cat_settings`, `cat_photo`, `cat_music`, `cat_video`, `cat_game`, `cat_network`, `memstick`, `memstick_fill`, `theme`, `theme_wallpaper`, `sound`, `system_settings`, `game_sharing`, `network_update`, `psp`, `ps2`, `ps1`, `psp_game`, `ps2_game`, `ps1_game`, `umd`, `remote_play`, `date_time`, `folder_music`, `folder_photo`, `browser`, `rss`, `home`, `android_apps` |
 | Sounds (`.ogg`, `.flac`, `.wav` or `.mp3`) | `up`, `down` (cursor; also confirm and back), `notice`, `notice_back` (option menus), `boot` (power-on), `launch` (game boot), `bgm` (optional background music) |
 | Text (`.txt`, optional) | `boot` — shown between the lines at power-on; `gameboot` — the caption under the game boot logo, which only appears when this file exists |
 
@@ -100,6 +100,7 @@ This project is licensed under the GNU General Public License v3.0; see [`LICENS
 
 - `app/src/main/cpp/at3_standalone` is PPSSPP's standalone extraction of FFmpeg's ATRAC3/ATRAC3+ decoders, under the GNU Lesser General Public License 2.1 or later; see [`COPYING.LGPL`](app/src/main/cpp/at3_standalone/COPYING.LGPL).
 - The built-in icons (`app/src/main/res/drawable/xmb_*.xml`) are [Material Symbols](https://github.com/google/material-design-icons) by Google, under the Apache License 2.0; see [`licenses/Apache-2.0-material-symbols.txt`](licenses/Apache-2.0-material-symbols.txt).
+- The PSP, PS2 and PS1 console and disc icons (`app/src/main/res/drawable-nodpi/xmb_psp*.png`, `xmb_ps1*.png`, `xmb_ps2*.png`) are from the XMB Monochrome theme of [libretro's retroarch-assets](https://github.com/libretro/retroarch-assets), under the Creative Commons Attribution 4.0 International license; see [`licenses/CC-BY-4.0-retroarch-assets.txt`](licenses/CC-BY-4.0-retroarch-assets.txt). They're used unchanged apart from conversion to RGBA PNG; the app adds its metallic shading when drawing them.
 - The built-in font (`app/src/main/res/font/xmb_default.ttf`) is M PLUS 1p Medium by the M+ Project, under the SIL Open Font License 1.1; see [`licenses/OFL-MPLUS1p.txt`](licenses/OFL-MPLUS1p.txt).
 - The built-in sounds are synthesized by [`tools/make_sounds.py`](tools/make_sounds.py) and are part of this project.
 

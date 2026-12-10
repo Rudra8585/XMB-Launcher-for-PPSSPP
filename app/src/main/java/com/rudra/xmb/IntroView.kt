@@ -24,8 +24,10 @@ class IntroView(
     private val mode: Mode,
     /** Shown between the lines at power-on; from the asset pack's boot.txt, none without it. */
     private val bootText: String?,
-    /** Under the game boot logo; from the asset pack's gameboot.txt. Without it there is no logo. */
+    /** Under the game boot logo; from the asset pack's gameboot.txt, only with a [gameWord]. */
     private val gameText: String?,
+    /** Up to three letters drawn in the game boot's thin-bar lettering, e.g. "PSP"; none when empty. */
+    private val gameWord: String?,
     private val onCue: () -> Unit, // play the sound at the right moment
     private val onDone: () -> Unit,
 ) : View(context) {
@@ -100,7 +102,8 @@ class IntroView(
     /** Stretches [text] horizontally so [s] spans [target] pixels, matching the PSP's wide lettering. */
     private fun fitWidth(s: String, target: Float) {
         text.textScaleX = 1f
-        text.textScaleX = target / text.measureText(s)
+        // A short message of your own isn't stretched into giant letters; a long one is narrowed to fit.
+        text.textScaleX = (target / text.measureText(s)).coerceAtMost(1.3f)
     }
 
     private fun blend(a: Int, b: Int, f: Float): Int {
@@ -148,7 +151,7 @@ class IntroView(
 
         // Logo.
         val logo = phase(t, 0.42f, 0.8f)
-        if (logo > 0f && gameText != null) drawPspLogo(c, w, h, logo, gameText)
+        if (logo > 0f && !gameWord.isNullOrEmpty()) drawWord(c, w, h, logo, gameWord, gameText)
 
         // Fade out through grey to black.
         val out = phase(t, GAME_FADE_START, GAME_FADE_START + 0.7f)
@@ -166,11 +169,41 @@ class IntroView(
     }
 
     /**
+     * [word] in the game boot's lettering: "PSP" exactly as the PSP draws it, anything else in the same
+     * thin bars, one letter to each of up to three places across the same span.
+     */
+    private fun drawWord(c: Canvas, w: Float, h: Float, a: Float, word: String, caption: String?) {
+        if (word == "PSP") { drawPspLogo(c, w, h, a, caption); return }
+        val top = h * 0.400f
+        val bot = h * 0.537f
+        val th = max(1.5f, h * 0.0032f)
+        bar.color = argb(a, 0x9A9A9A)
+        bar.strokeWidth = th
+        bar.strokeCap = Paint.Cap.SQUARE
+        val letters = word.take(3)
+        val glyphW = 0.146f
+        val gap = 0.015f
+        val span = letters.length * glyphW + (letters.length - 1) * gap
+        var x = 0.503f - span / 2
+        for (ch in letters) {
+            val segs = GLYPHS[ch] ?: continue
+            var i = 0
+            while (i < segs.size) {
+                fun px(u: Float) = w * (x + u * glyphW)
+                fun py(v: Float) = top + v * (bot - top)
+                c.drawLine(px(segs[i]), py(segs[i + 1]), px(segs[i + 2]), py(segs[i + 3]), bar)
+                i += 4
+            }
+            x += glyphW + gap
+        }
+    }
+
+    /**
      * The PSP wordmark, built from thin bars:
      * P = top bar, full-height left stem, right side down to the middle, middle bar;
      * S = top bar on the right half, centre stem, bottom bar on the left half.
      */
-    private fun drawPspLogo(c: Canvas, w: Float, h: Float, a: Float, caption: String) {
+    private fun drawPspLogo(c: Canvas, w: Float, h: Float, a: Float, caption: String?) {
         val top = h * 0.400f
         val mid = h * 0.472f
         val bot = h * 0.537f
@@ -184,6 +217,7 @@ class IntroView(
         p(0.269f, 0.415f)
         hBar(0.4985f, 0.571f, top); vBar(0.4985f, top, bot); hBar(0.419f, 0.4985f, bot)
         p(0.597f, 0.737f)
+        if (caption == null) return
 
         text.typeface = logoFont
         text.letterSpacing = 0f
@@ -205,11 +239,60 @@ class IntroView(
         text.textSize = h * 0.016f
         c.drawText("®", x0 + a1 + gap * 0.15f, base - h * 0.012f, text)
         text.textAlign = Paint.Align.CENTER
-        text.textSize = h * 0.018f
-        c.drawText("™", w * 0.748f, h * 0.548f, text)
     }
 
     companion object {
+        private const val M = 0.525f // the middle bar's height in a letter, as in the PSP's P
+
+        /** Lines (x0, y0, x1, y1) in a letter's box, 0..1 across and down, in the PSP logo's style. */
+        private fun g(vararg v: Float) = v
+        private val TOP = g(0f, 0f, 1f, 0f)
+        private val BOT = g(0f, 1f, 1f, 1f)
+        private val MID = g(0f, M, 1f, M)
+        private val LEFT = g(0f, 0f, 0f, 1f)
+        private val RIGHT = g(1f, 0f, 1f, 1f)
+        private fun of(vararg parts: FloatArray) = parts.fold(FloatArray(0)) { a, b -> a + b }
+
+        val GLYPHS: Map<Char, FloatArray> = mapOf(
+            'A' to of(TOP, LEFT, RIGHT, MID),
+            'B' to of(g(0f, 0f, 0.82f, 0f), g(0.82f, 0f, 0.82f, M), MID, g(1f, M, 1f, 1f), BOT, LEFT),
+            'C' to of(TOP, LEFT, BOT),
+            'D' to of(g(0f, 0f, 0.72f, 0f), g(0.72f, 0f, 1f, 0.28f), g(1f, 0.28f, 1f, 0.72f), g(1f, 0.72f, 0.72f, 1f), g(0.72f, 1f, 0f, 1f), LEFT),
+            'E' to of(TOP, LEFT, g(0f, M, 0.8f, M), BOT),
+            'F' to of(TOP, LEFT, g(0f, M, 0.8f, M)),
+            'G' to of(TOP, LEFT, BOT, g(1f, M, 1f, 1f), g(0.5f, M, 1f, M)),
+            'H' to of(LEFT, RIGHT, MID),
+            'I' to of(g(0.5f, 0f, 0.5f, 1f), g(0.2f, 0f, 0.8f, 0f), g(0.2f, 1f, 0.8f, 1f)),
+            'J' to of(g(0.3f, 0f, 1f, 0f), RIGHT, BOT, g(0f, M, 0f, 1f)),
+            'K' to of(LEFT, g(0f, M, 1f, 0f), g(0f, M, 1f, 1f)),
+            'L' to of(LEFT, BOT),
+            'M' to of(LEFT, RIGHT, g(0f, 0f, 0.5f, M), g(0.5f, M, 1f, 0f)),
+            'N' to of(LEFT, RIGHT, g(0f, 0f, 1f, 1f)),
+            'O' to of(TOP, BOT, LEFT, RIGHT),
+            'P' to of(TOP, LEFT, g(1f, 0f, 1f, M), MID),
+            'Q' to of(TOP, BOT, LEFT, RIGHT, g(0.62f, 0.68f, 1f, 1.05f)),
+            'R' to of(TOP, LEFT, g(1f, 0f, 1f, M), MID, g(0.45f, M, 1f, 1f)),
+            // The PSP's own S: the top bar on the right, a centre stem, the bottom bar on the left.
+            'S' to of(g(0.523f, 0f, 1f, 0f), g(0.523f, 0f, 0.523f, 1f), g(0f, 1f, 0.523f, 1f)),
+            'T' to of(TOP, g(0.5f, 0f, 0.5f, 1f)),
+            'U' to of(LEFT, RIGHT, BOT),
+            'V' to of(g(0f, 0f, 0.5f, 1f), g(0.5f, 1f, 1f, 0f)),
+            'W' to of(LEFT, RIGHT, g(0f, 1f, 0.5f, M), g(0.5f, M, 1f, 1f)),
+            'X' to of(g(0f, 0f, 1f, 1f), g(1f, 0f, 0f, 1f)),
+            'Y' to of(g(0f, 0f, 0.5f, M), g(1f, 0f, 0.5f, M), g(0.5f, M, 0.5f, 1f)),
+            'Z' to of(TOP, BOT, g(1f, 0f, 0f, 1f)),
+            '0' to of(TOP, BOT, LEFT, RIGHT, g(1f, 0f, 0f, 1f)),
+            '1' to of(g(0.5f, 0f, 0.5f, 1f), g(0.28f, 0.18f, 0.5f, 0f)),
+            '2' to of(TOP, g(1f, 0f, 1f, M), MID, g(0f, M, 0f, 1f), BOT),
+            '3' to of(TOP, g(0.2f, M, 1f, M), BOT, RIGHT),
+            '4' to of(g(0f, 0f, 0f, M), MID, RIGHT),
+            '5' to of(TOP, g(0f, 0f, 0f, M), MID, g(1f, M, 1f, 1f), BOT),
+            '6' to of(TOP, LEFT, MID, g(1f, M, 1f, 1f), BOT),
+            '7' to of(TOP, RIGHT),
+            '8' to of(TOP, MID, BOT, LEFT, RIGHT),
+            '9' to of(TOP, g(0f, 0f, 0f, M), MID, RIGHT, BOT),
+        )
+
         /** When the black veil is gone and the waves show; the menu reveal is timed from here. */
         const val BOOT_END = 3.4f
         private const val BOOT_CUE = 0.15f

@@ -28,7 +28,14 @@ android {
         versionName = System.getenv("XMB_VERSION_NAME") ?: "1.0-dev"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
+        // ScreenScraper's developer credentials, which it issues per app: from keystore.properties
+        // (ssDevId, ssDevPassword) or the environment (CI secrets). Without them its scraping is off.
+        fun quoted(v: String?) = "\"" + (v ?: "").replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        buildConfigField("String", "SS_DEV_ID", quoted(signingValue("ssDevId", "XMB_SS_DEV_ID")))
+        buildConfigField("String", "SS_DEV_PASSWORD", quoted(signingValue("ssDevPassword", "XMB_SS_DEV_PASSWORD")))
     }
+
+    buildFeatures { buildConfig = true }
 
     externalNativeBuild {
         cmake {
