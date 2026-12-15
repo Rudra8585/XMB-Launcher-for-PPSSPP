@@ -18,10 +18,22 @@ public class Typeface {
         String name = family == null ? "Segoe UI" : switch (family) {
             case "sans-serif-light", "sans-serif-thin" -> "Segoe UI Light";
             case "sans-serif-medium" -> "Segoe UI Semibold";
+            case "sans-serif-condensed" -> "Bahnschrift SemiCondensed";
             case "serif" -> "Times New Roman";
             case "monospace" -> "Consolas";
             default -> "Segoe UI";
         };
         return new Typeface(new Font(name, style & 3, 12));
     }
+
+    /** A TrueType or OpenType font file. */
+    public static Typeface createFromFile(java.io.File file) {
+        try {
+            return new Typeface(Font.createFont(Font.TRUETYPE_FONT, file));
+        } catch (Exception e) {
+            throw new RuntimeException("Font could not be read: " + file, e);
+        }
+    }
+
+    public static Typeface createFromFile(String path) { return createFromFile(new java.io.File(path)); }
 }

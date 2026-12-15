@@ -86,7 +86,7 @@ class IntroView(
         val w = width.toFloat()
         val h = height.toFloat()
         val label = bootText ?: return
-        val words = phase(t, 0.3f, 0.6f) * (1f - phase(t, 1.95f, 2.4f))
+        val words = phase(t, 0.0f, 0.15f) * (1f - phase(t, 1.45f, 1.7f))
         if (words > 0f) {
             // Small and light enough to sit between the two hairlines, spaced out rather than stretched.
             text.typeface = sceFont
@@ -94,7 +94,7 @@ class IntroView(
             text.letterSpacing = 0.16f
             fitWidth(label, w * 0.37f)
             text.color = argb(words, 0xFFFFFF)
-            c.drawText(label, w / 2, h * 0.4915f + text.textSize * 0.36f, text)
+            c.drawText(label, w / 2, h * 0.497f + text.textSize * 0.36f, text)
             text.textScaleX = 1f
         }
     }
@@ -294,8 +294,8 @@ class IntroView(
         )
 
         /** When the black veil is gone and the waves show; the menu reveal is timed from here. */
-        const val BOOT_END = 3.4f
-        private const val BOOT_CUE = 0.15f
+        const val BOOT_END = 3.2f
+        private const val BOOT_CUE = 0.05f
         // The logo holds, then fades to black; the game starts once the black has settled.
         private const val GAME_FADE_START = 6.55f
         const val GAME_END = 7.6f

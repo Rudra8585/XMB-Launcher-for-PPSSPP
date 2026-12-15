@@ -223,10 +223,17 @@ class Prefs(ctx: Context) {
     var bgm: Boolean
         get() = bool("bgm", false)
         set(v) = setBool("bgm", v)
-    /** Theme Settings › Wave Style: the PSP's classic two bands, or the modern ribbons (the default). */
-    var classicWaves: Boolean
-        get() = bool("classicWaves", false)
-        set(v) = setBool("classicWaves", v)
+    /**
+     * Theme Settings › Wave Style: "modern" (the default), "classic" (the PSP's waves) or "original"
+     * (the PSP's soft layered background). Earlier versions kept only whether Classic was on.
+     */
+    var waveStyle: String
+        get() = sp.getString("waveStyle", null) ?: if (bool("classicWaves", false)) "classic" else "modern"
+        set(v) = sp.edit().putString("waveStyle", v).apply()
+    /** Theme Settings › Font: the key of one of [Fonts]. */
+    var font: String
+        get() = sp.getString("font", null) ?: Fonts.DEFAULT
+        set(v) = sp.edit().putString("font", v).apply()
     /** System Settings › Check for Updates at Start: looks for a newer release once a day. */
     var updateAtStart: Boolean
         get() = bool("updateAtStart", true)
@@ -379,7 +386,13 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
 
 /** Wave background palettes: top-left, middle and bottom-right of the diagonal gradient. */
 object Themes {
-    class Palette(val name: String, val c0: Int, val c1: Int, val c2: Int)
+    /**
+     * A theme colour. [c0]..[c2] are the Waves Modern gradient, dark to light. [k] is the PSP's own
+     * backdrop for it (Classic and Original): first its corners (top left, top right, bottom left and
+     * bottom middle, for its swatch), then the six colours the backdrop is made from: left and right
+     * at the top, the middle and the bottom of the screen (see WaveShader's pspBack).
+     */
+    class Palette(val name: String, val c0: Int, val c1: Int, val c2: Int, val k: IntArray)
 
     private fun shade(base: Int, f: Float): Int {
         fun ch(s: Int) = (((base shr s) and 0xFF) * f).toInt().coerceIn(0, 255)
@@ -391,55 +404,109 @@ object Themes {
         return (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
     }
 
-    private fun monthly(name: String, base: Int) = Palette(name, shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f))
+    private fun mid(a: Int, b: Int): Int {
+        fun ch(s: Int) = (((a shr s) and 0xFF) + ((b shr s) and 0xFF)) / 2
+        return (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+    }
 
-    // The PSP's "Original" theme changes color every month.
-    val months = listOf(
-        monthly("January", 0xC4C4C8), monthly("February", 0xD8B81E), monthly("March", 0x6DBB18),
-        monthly("April", 0xE6728A), monthly("May", 0x1E9C2A), monthly("June", 0x9A61C8),
-        monthly("July", 0x00ACB4), monthly("August", 0x0F63D5), monthly("September", 0x7A3FB3),
-        monthly("October", 0xD49416), monthly("November", 0x8D5A2B), monthly("December", 0xC82121),
+    /** A PSP colour from its measured backdrop; the modern gradient is made from its main colour. */
+    private fun psp(name: String, vararg k: Int): Palette {
+        val base = mid(k[0], k[1])
+        return Palette(name, shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f), k)
+    }
+
+    /** A colour of the player's own: a backdrop made the way the PSP's are, a little paler to the right. */
+    private fun ownColour(name: String, base: Int) = Palette(name, shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f),
+        intArrayOf(base, tint(base, 0.14f), shade(base, 0.92f), tint(base, 0.08f),
+            base, tint(base, 0.22f), shade(base, 0.85f), tint(base, 0.12f), shade(base, 0.78f), tint(base, 0.06f)))
+
+    /**
+     * Every colour in the PSP's Theme Settings › Color (system software 6.61), in its order, measured
+     * from its screen: 22 colours, then the twelve that By Month goes through, January to December.
+     */
+    val colours = listOf(
+        psp("Pink", 0xF5708B, 0xFA7E98, 0xFE87B0, 0xFF99BB, 0xF16F8B, 0xFE758F, 0xFD749C, 0xFF99B4, 0xFF86B0, 0xFFAFCB),
+        psp("Hot Pink", 0xF9316B, 0xFF3B79, 0xFE48A1, 0xFF4FA7, 0xF62F69, 0xFF3A73, 0xFF2F82, 0xFF5096, 0xFF3F9A, 0xFF63BC),
+        psp("Crimson", 0xC30030, 0xE50042, 0xF21B5D, 0xFB005A, 0xBA0031, 0xE70036, 0xDF0045, 0xFD0058, 0xF3004B, 0xFF0078),
+        psp("Magenta", 0xDB39AE, 0xC22C99, 0xEA4ABE, 0xDE36AE, 0xE33DB5, 0xBD2993, 0xE43CB6, 0xC82B9B, 0xE63CB5, 0xD02CA0),
+        psp("Plum", 0xB3028A, 0x8B0167, 0xD41699, 0xC00284, 0xC10296, 0x83015F, 0xC50290, 0x990177, 0xCD028E, 0xA70271),
+        psp("Wine", 0x8B005E, 0x600035, 0xAC1582, 0x9D005F, 0x98006B, 0x59002C, 0x9E0070, 0x76003B, 0xA5006F, 0x8C0042),
+        psp("Lavender", 0xA098CD, 0xB5AADA, 0x8779AE, 0x8D89C8, 0x9891C7, 0xBCAFDF, 0x8A83BD, 0xAAA4DE, 0x8277B1, 0x9FA1E4),
+        psp("Periwinkle", 0x6C66B4, 0x7F74C6, 0x474690, 0x565FB1, 0x6561AD, 0x837ACF, 0x51539F, 0x787CD0, 0x42449A, 0x717FD2),
+        psp("Indigo", 0x514493, 0x6C5AB7, 0x353D75, 0x434C9D, 0x473C85, 0x735FC8, 0x363A7F, 0x605BC8, 0x2F3978, 0x5A5FCB),
+        psp("Mint", 0x00D935, 0x00E76B, 0x15CE61, 0x00DE7D, 0x00D326, 0x00EB73, 0x00D348, 0x00ED99, 0x00D15D, 0x00F1B5),
+        psp("Emerald", 0x02B83D, 0x02D075, 0x16AB37, 0x02C255, 0x02B02D, 0x02D57A, 0x02AE2F, 0x02DD88, 0x02B130, 0x02DE96),
+        psp("Forest", 0x007E2D, 0x00A64A, 0x15792F, 0x009D3C, 0x007024, 0x00AF4F, 0x007A28, 0x00BE56, 0x007C27, 0x00CC5F),
+        psp("Slate", 0x444061, 0x565077, 0x383852, 0x444269, 0x3D3957, 0x5B5483, 0x323150, 0x575380, 0x31314F, 0x595787),
+        psp("Dusk", 0x302941, 0x3C344F, 0x29283D, 0x2B2946, 0x2B253C, 0x403655, 0x242138, 0x3E3755, 0x202036, 0x3B3558),
+        psp("Midnight", 0x191028, 0x160D24, 0x211E34, 0x0F0D26, 0x1A112A, 0x160C24, 0x100A25, 0x0B0A1C, 0x110D29, 0x090B1C),
+        psp("Charcoal", 0x323240, 0x3D3D4B, 0x15151E, 0x00000D, 0x2D2D3C, 0x3E3E4D, 0x040411, 0x131321, 0x00000D, 0x00000D),
+        psp("Lilac", 0xDCB7D7, 0xE7BCD9, 0xA7ADD6, 0xA3A9D5, 0xD8B5D6, 0xEABDD9, 0xA6ACD5, 0xC5B3D6, 0xA3AAD5, 0xA1A7D5),
+        psp("Steel", 0x8C95A4, 0xAFB7C6, 0x99A3A8, 0x9BA2A6, 0x828A99, 0xB3BCCA, 0x6E7279, 0x92979E, 0x98A2A6, 0x9DA1A4),
+        psp("Violet", 0x792BEE, 0xD57BFD, 0x1B1E7B, 0x130A92, 0x5A0FE7, 0xEA89FF, 0x14078F, 0x9328FF, 0x050E6C, 0x3804E2),
+        psp("Rose", 0xEC3284, 0xFD91AC, 0x921547, 0xA50250, 0xE41275, 0xFFAEBC, 0x9C0241, 0xFA4C9C, 0x890032, 0xD90F92),
+        psp("Gold", 0xD4A50C, 0xF3D73A, 0xBE8215, 0xCC960B, 0xCB9500, 0xFAE345, 0xC58A02, 0xEAC92A, 0xBF8101, 0xE3B920),
+        psp("Khaki", 0xA58C5D, 0xCFBB8F, 0x664A20, 0x83683C, 0x997F50, 0xD3BD92, 0x725526, 0xB69F73, 0x624518, 0xBCA578),
+        psp("January", 0xDDDDDD, 0xD9D9D9, 0xAFB0B1, 0xB5B6B6, 0xDEDEDE, 0xD7D7D7, 0xB6B6B6, 0xCAC9C9, 0xACACAD, 0xC3C4C3),
+        psp("February", 0xF3DF45, 0xF4E149, 0xEDE447, 0xECDA3E, 0xF3DE41, 0xF3DD48, 0xE8C525, 0xEBCB3C, 0xEADC38, 0xEED44B),
+        psp("March", 0x98E916, 0xB0E51C, 0xA2D328, 0x8FDF06, 0x90E716, 0xB7E91D, 0x8AC812, 0x88E106, 0x90CC07, 0x8DFF04),
+        psp("April", 0xF18FA7, 0xEEA9B4, 0xF85A8C, 0xF4688E, 0xF286A2, 0xEEAFB8, 0xF56995, 0xEEA2B0, 0xF75688, 0xEF8295),
+        psp("May", 0x0AA10A, 0x0AC20A, 0x1CA11C, 0x0AB50A, 0x0A950A, 0x0AC90A, 0x0A9F0A, 0x0ACE0A, 0x0AA10A, 0x0AD50A),
+        psp("June", 0xB567C7, 0xD380F1, 0x7E68B7, 0x8D68E0, 0xA85EB4, 0xDF85FF, 0x9065BD, 0xBE7CFF, 0x7C63C2, 0x9F6DFF),
+        psp("July", 0x00B49A, 0x01CFBA, 0x15BCBF, 0x04D0D3, 0x00AB90, 0x01D4C0, 0x00B8B1, 0x05E1D8, 0x00C2C2, 0x0CE8E9),
+        psp("August", 0x000B5A, 0x093392, 0x44A0D3, 0x2AAAD6, 0x00034A, 0x0B379B, 0x1452B4, 0x0B8EC4, 0x309FD3, 0x1EBCDC),
+        psp("September", 0xBA4EC4, 0xA038A8, 0xD066E3, 0xC352D5, 0xC555D1, 0x9B31A1, 0xC555D3, 0xAA37B6, 0xCB5ADE, 0xB544C6),
+        psp("October", 0xECB61C, 0xEDAC17, 0xE6D419, 0xECC10D, 0xECB91D, 0xECAA17, 0xEEB60F, 0xEDAD18, 0xE8C907, 0xEEB616),
+        psp("November", 0x774A18, 0x774A18, 0x9C7A38, 0x98742E, 0x784A18, 0x784A18, 0x886023, 0x8A6126, 0x98742E, 0x98742E),
+        psp("December", 0xF51B17, 0xFD1A16, 0xE62724, 0xF91915, 0xF01B17, 0xFF1A16, 0xEF1915, 0xFF1915, 0xED1914, 0xFF1916),
     )
 
-    // Sampled from the wave reference videos.
-    val fixed = listOf(
-        Palette("Blue", 0x0207B5, 0x0C85F3, 0x3EF0FB),
-        Palette("Baby Blue", 0x39DAFA, 0x76F6FD, 0xB3FFFD),
-        Palette("Lime Green", 0x40C805, 0x86E812, 0xBCFF4D),
-        Palette("Violet", 0x260060, 0x3F00AA, 0xB900F6),
-        Palette("White", 0xB8B6C4, 0xD6DEE8, 0xF4FAFE),
-    )
+    /** By Month: the last twelve colours, one for each month. */
+    val months = colours.takeLast(12)
+
+    /** Colours earlier versions offered, and the PSP colour each one now shows. */
+    private val renamed = mapOf("Blue" to "August", "Baby Blue" to "July", "Lime Green" to "March", "White" to "January")
 
     /** The colour of the "Custom" theme, set from Theme Settings › Custom Colour. */
     @Volatile var customBase = 0x2F7FD8
 
-    fun custom(base: Int) = Palette("custom", shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f))
+    fun custom(base: Int) = ownColour("custom", base)
 
+    /** [key] as the picker lists it: a colour saved under an older name finds its row. */
+    fun key(key: String) = renamed[key] ?: key
+
+    /** The picker's rows, as on the PSP: By Month, every colour, then the player's own colour. */
     val choices: List<Pair<String, String>> get() =
-        listOf("original" to "Original") + fixed.map { it.name to it.name } + months.map { it.name to it.name } + ("custom" to "Custom Colour")
+        listOf("original" to "By Month") + colours.map { it.name to it.name } + ("custom" to "Custom Colour")
 
     /** [p] with its colours made richer (more saturated, a touch deeper), for Vibrant Mode. */
     fun vivid(p: Palette): Palette {
         fun boost(c: Int): Int {
             val hsv = FloatArray(3)
             android.graphics.Color.colorToHSV(c or 0xFF000000.toInt(), hsv)
-            hsv[1] = (hsv[1] * 1.55f + 0.06f).coerceAtMost(1f)
-            hsv[2] = (hsv[2] * 0.94f).coerceAtMost(1f)
+            // Greys stay grey: a colour with almost no hue would otherwise be tinted red.
+            if (hsv[1] >= 0.06f) hsv[1] = (hsv[1] * 1.22f + 0.03f).coerceAtMost(1f) // richer, still the same colour
+            hsv[2] = (hsv[2] * 0.97f).coerceAtMost(1f)
             return android.graphics.Color.HSVToColor(hsv) and 0xFFFFFF
         }
-        return Palette(p.name, boost(p.c0), boost(p.c1), boost(p.c2))
+        return Palette(p.name, boost(p.c0), boost(p.c1), boost(p.c2), IntArray(p.k.size) { boost(p.k[it]) })
     }
 
     fun current(key: String): Palette {
-        if (key == "original") return months[Calendar.getInstance().get(Calendar.MONTH)]
+        val month = months[Calendar.getInstance().get(Calendar.MONTH)]
+        if (key == "original") return month
         if (key == "custom") return custom(customBase)
-        return (fixed + months).firstOrNull { it.name == key } ?: months[Calendar.getInstance().get(Calendar.MONTH)]
+        val name = renamed[key] ?: key
+        return colours.firstOrNull { it.name == name } ?: month
     }
 
     /** The colour square the PSP shows beside a theme. */
-    fun swatch(key: String): Int = 0xFF000000.toInt() or current(key).c1
+    fun swatch(key: String): Int = 0xFF000000.toInt() or current(key).k[0]
 
-    fun label(key: String) = choices.firstOrNull { it.first == key }?.second ?: "Original"
+    /** The swatch's lighter corner: the PSP's squares shade from one to the other. */
+    fun swatchLight(key: String): Int = 0xFF000000.toInt() or current(key).k[1]
+
+    fun label(key: String) = choices.firstOrNull { it.first == (renamed[key] ?: key) }?.second ?: "By Month"
 }
 
 /** Starts PSP games in PPSSPP, one of the PSP's emulators (see [Emulators]). */

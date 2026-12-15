@@ -98,6 +98,9 @@ class BubbleView(context: Context, private val host: BubbleHost, private val fon
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = font; color = Color.WHITE }
+
+    /** Theme Settings › Font: the lettering, changed in place. */
+    fun setFont(t: Typeface) { text.typeface = t; invalidate() }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val camera = Camera()
     private val matrix = Matrix()
@@ -523,6 +526,9 @@ class BubbleView(context: Context, private val host: BubbleHost, private val fon
         val k = height / 272f
         text.textSize = 12f * k
         text.textAlign = Paint.Align.LEFT
+        // Always in the built-in lettering: a font the player picks may have no △.
+        val chosen = text.typeface
+        text.typeface = font
         val label = "△ Options"
         val w = text.measureText(label) + 14f * k
         val h = 19f * k
@@ -538,6 +544,7 @@ class BubbleView(context: Context, private val host: BubbleHost, private val fon
         fill.style = Paint.Style.FILL
         text.alpha = (255 * a).toInt()
         c.drawText(label, r.left + 7f * k, r.centerY() + text.textSize * 0.35f, text)
+        text.typeface = chosen
         fill.alpha = 255
     }
 

@@ -137,7 +137,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
         if (newBoot) prefs.ppssppOpen = false // nothing survives a restart of the device
         pack = AssetPack(this, prefs.useImported)
         sfx = Sfx(this, pack, prefs)
-        font = pack.font()
+        font = Fonts.typeface(prefs.font, pack.font(), ownFontFile)
         library = GameLibrary(this, { pspMedia.mediaDir(it) }, { prefs.pspHdArt }, { prefs.pspUpscale })
         library.onArt = { xmb.clearIconCache(); xmb.refresh() }
         library.onUpscale = { upscaleChanged(it) }
@@ -150,7 +150,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
             force169 = prefs.screen169
         }
         waves = WaveView(this).apply {
-            setClassic(prefs.classicWaves)
+            setStyle(waveStyleNumber(prefs.waveStyle))
             setPalette(palette())
             setAnimated(true)
         }
@@ -280,9 +280,9 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
             }) {
                 removeIntro()
                 val now = SystemClock.uptimeMillis()
-                handler.postAtTime({ xmb.setChrome(0f, 1f, speed = 5f) }, bootToken, now + CLOCK_AFTER_BOOT_MS)
+                handler.postAtTime({ xmb.setChrome(0f, 1f, speed = 12f) }, bootToken, now + CLOCK_AFTER_BOOT_MS)
                 handler.postAtTime({
-                    xmb.setChrome(1f, 1f, speed = 5f)
+                    xmb.setChrome(1f, 1f, speed = 12f)
                     applyBackground(fade = true) // a picture of the player's own comes in with the menu
                     bootLocked = false // input comes back the moment the menu appears
                     checkEmulator()
@@ -410,7 +410,45 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
      * a little less often, and the menus' slow idle motion at a lower frame rate.
      */
     /** The theme's colours, richer in Vibrant Mode. */
-    private fun palette(): Themes.Palette = Themes.current(prefs.theme).let { if (prefs.vibrant) Themes.vivid(it) else it }
+    private fun palette(key: String = prefs.theme): Themes.Palette = Themes.current(key).let { if (prefs.vibrant) Themes.vivid(it) else it }
+
+    /** Theme Settings › Wave Style, as [WaveView.setStyle] takes it. */
+    private fun waveStyleNumber(key: String) = when (key) { "classic" -> 1; "original" -> 2; else -> 0 }
+
+    // ------------------------------------------------------------ font
+
+    /** Theme Settings › Font › Choose Font File: a copy of the player's font. */
+    private val ownFontFile get() = java.io.File(filesDir, "font_own")
+
+    private fun applyFont() {
+        font = Fonts.typeface(prefs.font, pack.font(), ownFontFile)
+        xmb.setFont(font)
+        favView.setFont(font)
+        allView.setFont(font)
+        xmb.refresh()
+    }
+
+    private fun pickFont() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("font/ttf", "font/otf", "application/x-font-ttf", "application/x-font-otf", "application/vnd.ms-opentype", "application/octet-stream"))
+        try {
+            @Suppress("DEPRECATION") startActivityForResult(intent, REQ_FONT)
+        } catch (e: Exception) {
+            xmb.showDialog("This device has no file picker.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    private fun fontPicked(uri: Uri) {
+        val ok = try {
+            val tmp = java.io.File(filesDir, "font.new")
+            contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+            // Only a file Android can read as a font is kept.
+            Typeface.createFromFile(tmp)
+            tmp.length() > 0 && (!ownFontFile.exists() || ownFontFile.delete()) && tmp.renameTo(ownFontFile)
+        } catch (e: Exception) { false }
+        if (ok) { prefs.font = Fonts.OWN; applyFont() }
+        else xmb.showDialog("That file is not a font that can be used.", listOf("OK")) { xmb.closeDialog() }
+    }
 
     private fun applyVibrant() {
         waves.setPalette(palette())
@@ -836,11 +874,13 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                 XItem(
                     title = "Theme Settings", icon = icon("theme"), sub = level(
                         XItem(
-                            title = "Theme", icon = icon("theme"),
+                            title = "Colour", icon = icon("theme"),
                             value = { Themes.label(prefs.theme) },
                             swatch = { Themes.swatch(prefs.theme) },
-                            choices = { Themes.choices }, current = { prefs.theme },
-                            choiceSwatch = { Themes.swatch(it) },
+                            choices = { Themes.choices }, current = { Themes.key(prefs.theme) },
+                            // The PSP's picker: a square for each colour, the waves showing each one as it's passed.
+                            colourSwatch = { k -> if (k == "original" || k == "custom") null else intArrayOf(Themes.swatch(k), Themes.swatchLight(k)) },
+                            preview = { k -> waves.setPalette(palette(k)) },
                             onChoose = { prefs.theme = it; waves.setPalette(palette()) },
                         ),
                         toggle("Vibrant Mode", icon("theme"), { prefs.vibrant }, {
@@ -872,11 +912,18 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                         ),
                         XItem(
                             title = "Wave Style", icon = icon("theme_wallpaper"),
-                            subtitle = { "Classic: the PSP's own waves. Modern: shining ribbons." },
-                            value = { if (prefs.classicWaves) "Waves Classic" else "Waves Modern" },
-                            choices = { listOf("classic" to "Waves Classic", "modern" to "Waves Modern") },
-                            current = { if (prefs.classicWaves) "classic" else "modern" },
-                            onChoose = { prefs.classicWaves = it == "classic"; waves.setClassic(prefs.classicWaves) },
+                            subtitle = { "Original and Classic: the PSP's own. Modern: shining ribbons." },
+                            value = { WAVE_STYLES.firstOrNull { it.first == prefs.waveStyle }?.second ?: "Waves Modern" },
+                            choices = { WAVE_STYLES }, current = { prefs.waveStyle },
+                            preview = { waves.setStyle(waveStyleNumber(it)) },
+                            onChoose = { prefs.waveStyle = it; waves.setStyle(waveStyleNumber(it)) },
+                        ),
+                        XItem(
+                            title = "Font", icon = icon("theme"),
+                            subtitle = { "The lettering of the menu" },
+                            value = { Fonts.label(prefs.font, ownFontFile.isFile) },
+                            choices = { Fonts.choices(ownFontFile.isFile) }, current = { prefs.font },
+                            onChoose = { k -> if (k == Fonts.PICK) pickFont() else { prefs.font = k; applyFont() } },
                         ),
                         toggle("Wave Animation", icon("theme_wallpaper"), { waveAnimated }, {
                             waveAnimated = it; waves.setAnimated(it)
@@ -1501,6 +1548,10 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FONT) {
+            if (resultCode == RESULT_OK) data?.data?.let { fontPicked(it) }
+            return
+        }
         if (requestCode == REQ_BACKGROUND) {
             if (resultCode == RESULT_OK) data?.data?.let { backgroundPicked(it) }
             return
@@ -2854,10 +2905,12 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
         private const val REQ_MUSIC = 5
         private const val REQ_SOUND = 6
         private const val REQ_BACKGROUND = 7
+        private const val REQ_FONT = 31
+        private val WAVE_STYLES = listOf("original" to "Original", "classic" to "Waves Classic", "modern" to "Waves Modern")
 
         // Measured from a real PSP: after the boot veil lifts, the clock appears, then the menu.
-        private const val CLOCK_AFTER_BOOT_MS = 2750L
-        private const val MENU_AFTER_BOOT_MS = 3450L
+        private const val CLOCK_AFTER_BOOT_MS = 0L
+        private const val MENU_AFTER_BOOT_MS = 650L
         /** Black held before the power-on sequence begins. */
         private const val BOOT_HOLD_MS = 600L
         private const val BUBBLES_AFTER_START_MS = 6000L

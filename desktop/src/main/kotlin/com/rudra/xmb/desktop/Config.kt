@@ -13,6 +13,8 @@ object Config {
     val cache: File = File(dir, "cache").apply { mkdirs() }
     val soundsDir: File = File(dir, "sounds")
     val backgroundFile: File = File(dir, "background")
+    /** Theme Settings › Font › Choose Font File: a copy of the player's font. */
+    val ownFontFile: File = File(dir, "font_own")
     private val file = File(dir, "settings.properties")
     private val p = Properties().apply { if (file.isFile) file.reader(Charsets.UTF_8).use { load(it) } }
 
@@ -62,10 +64,14 @@ object Config {
         get() = bool("customBackground", false)
         set(v) = setBool("customBackground", v)
 
-    /** Theme Settings › Wave Style: the PSP's classic two bands, or the modern ribbons (the default). */
-    var classicWaves: Boolean
-        get() = bool("classicWaves", false)
-        set(v) = setBool("classicWaves", v)
+    /** Theme Settings › Wave Style: "modern" (the default), "classic" or "original", as on the phone. */
+    var waveStyle: String
+        get() = str("waveStyle") ?: if (bool("classicWaves", false)) "classic" else "modern"
+        set(v) = setStr("waveStyle", v)
+    /** Theme Settings › Font: the key of one of [com.rudra.xmb.Fonts]. */
+    var font: String
+        get() = str("font") ?: com.rudra.xmb.Fonts.DEFAULT
+        set(v) = setStr("font", v)
     var waveAnimation: Boolean
         get() = bool("waveAnimation", true)
         set(v) = setBool("waveAnimation", v)

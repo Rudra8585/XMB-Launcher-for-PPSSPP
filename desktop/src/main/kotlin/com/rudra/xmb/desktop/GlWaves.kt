@@ -62,6 +62,7 @@ class GlWaves private constructor(private val arena: Arena) {
     private var aPos = 0
     private var uRes = 0; private var uTime = 0; private var uC0 = 0; private var uC1 = 0; private var uC2 = 0
     private var uBright = 0; private var uBoot = 0; private var uStyle = -1
+    private val uK = IntArray(6)
     private lateinit var quad: MemorySegment
     private var fbo = 0
     private var rbo = 0
@@ -147,6 +148,7 @@ class GlWaves private constructor(private val arena: Arena) {
         aPos = getAttribLocation.invokeWithArguments(program, arena.allocateUtf8String("aPos")) as Int
         uRes = uniform("uRes"); uTime = uniform("uTime"); uC0 = uniform("uC0"); uC1 = uniform("uC1"); uC2 = uniform("uC2")
         uBright = uniform("uBright"); uBoot = uniform("uBoot"); uStyle = uniform("uStyle")
+        for (i in 0 until 6) uK[i] = uniform("uK$i")
 
         // As on the phone: a strip of thin columns, the wave shapes worked out at each column edge.
         val n = WaveShader.COLUMNS
@@ -178,7 +180,7 @@ class GlWaves private constructor(private val arena: Arena) {
     /**
      * Draws one frame with the phone's uniforms and copies it into [out] (w × h, 0xRRGGBB, top row first).
      */
-    fun render(w: Int, h: Int, time: Float, c: FloatArray, bright: Float, boot: Float, out: IntArray, classic: Boolean = false) {
+    fun render(w: Int, h: Int, time: Float, c: FloatArray, bright: Float, boot: Float, out: IntArray, style: Int = 0) {
         size(w, h)
         glBindFramebuffer.invokeWithArguments(0x8D40, fbo)
         glViewport.invokeWithArguments(0, 0, w, h)
@@ -190,9 +192,10 @@ class GlWaves private constructor(private val arena: Arena) {
         glUniform3f.invokeWithArguments(uC0, c[0], c[1], c[2])
         glUniform3f.invokeWithArguments(uC1, c[3], c[4], c[5])
         glUniform3f.invokeWithArguments(uC2, c[6], c[7], c[8])
+        for (i in 0 until 6) glUniform3f.invokeWithArguments(uK[i], c[9 + i * 3], c[10 + i * 3], c[11 + i * 3])
         glUniform1f.invokeWithArguments(uBright, bright)
         glUniform1f.invokeWithArguments(uBoot, boot)
-        if (uStyle >= 0) glUniform1f.invokeWithArguments(uStyle, if (classic) 1f else 0f)
+        if (uStyle >= 0) glUniform1f.invokeWithArguments(uStyle, style.toFloat())
         glDrawArrays.invokeWithArguments(5, 0, (WaveShader.COLUMNS + 1) * 2) // TRIANGLE_STRIP
         glPixelStorei.invokeWithArguments(0x0D05, 4) // PACK_ALIGNMENT
         glReadPixels.invokeWithArguments(0, 0, w, h, 0x80E1, 0x8367, pixels) // BGRA, 8_8_8_8_REV: 0xAARRGGBB ints

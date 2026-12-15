@@ -19,7 +19,7 @@ object Bench {
         val gl = GlWaves.create()
         if (gl != null) {
             val out = IntArray(1920 * 1080)
-            val c = FloatArray(9) { 0.5f }
+            val c = FloatArray(27) { 0.5f }
             repeat(5) { gl.render(1920, 1080, it.toFloat(), c, 1f, 1000f, out) }
             t = System.nanoTime()
             repeat(60) { gl.render(1920, 1080, it * 0.03f, c, 1f, 1000f, out) }
@@ -27,9 +27,21 @@ object Bench {
             val img = java.awt.image.BufferedImage(1920, 1080, java.awt.image.BufferedImage.TYPE_INT_RGB)
             Themes.current("original").let { p ->
                 fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
-                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2)
+                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9])
                 gl.render(1920, 1080, 20f, cc, 1f, 1000f, (img.raster.dataBuffer as java.awt.image.DataBufferInt).data)
                 javax.imageio.ImageIO.write(img, "png", java.io.File(System.getProperty("java.io.tmpdir"), "xmb-gl-waves.png"))
+            }
+            // XMB_SWATCHES=folder: every colour as Waves Classic, plain and vibrant, for checking against the PSP.
+            System.getenv("XMB_SWATCHES")?.let { dir ->
+                val small = java.awt.image.BufferedImage(480, 272, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
+                Themes.colours.forEachIndexed { i, base ->
+                    for ((tag, p) in listOf("n" to base, "v" to Themes.vivid(base))) {
+                        val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9])
+                        gl.render(480, 272, 20f, cc, 1f, 1000f, (small.raster.dataBuffer as java.awt.image.DataBufferInt).data, style = 1)
+                        javax.imageio.ImageIO.write(small, "png", java.io.File(dir, "c%02d_%s.png".format(i, tag)))
+                    }
+                }
             }
         }
 

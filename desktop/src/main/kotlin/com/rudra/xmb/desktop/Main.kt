@@ -117,7 +117,8 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         applyVibrant()
         waves.setPalette(palette())
         waves.animated = Config.waveAnimation
-        waves.classic = Config.classicWaves
+        waves.style = waveStyleNumber(Config.waveStyle)
+        applyFont()
         applyBackground()
         setupWindow()
         sfx.preload()
@@ -418,9 +419,9 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
             showIntro(IntroView.Mode.BOOT, onCue = { sfx.play(Sfx.Id.BOOT, force = true) }) {
                 removeIntro()
                 startBgm(1800) // rising as the power-on sound ends
-                later(CLOCK_AFTER_BOOT_MS) { xmb.setChrome(0f, 1f, speed = 5f) }
+                later(CLOCK_AFTER_BOOT_MS) { xmb.setChrome(0f, 1f, speed = 12f) }
                 later(MENU_AFTER_BOOT_MS) {
-                    xmb.setChrome(1f, 1f, speed = 5f)
+                    xmb.setChrome(1f, 1f, speed = 12f)
                     bootLocked = false
                 }
             }
@@ -508,11 +509,13 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         XItem(
             title = "Theme Settings", icon = icon("theme"), sub = level(
                 XItem(
-                    title = "Theme", icon = icon("theme"),
+                    title = "Colour", icon = icon("theme"),
                     value = { Themes.label(Config.theme) },
                     swatch = { Themes.swatch(Config.theme) },
-                    choices = { Themes.choices }, current = { Config.theme },
-                    choiceSwatch = { Themes.swatch(it) },
+                    choices = { Themes.choices }, current = { Themes.key(Config.theme) },
+                    // The PSP's picker: a square for each colour, the waves showing each one as it's passed.
+                    colourSwatch = { k -> if (k == "original" || k == "custom") null else intArrayOf(Themes.swatch(k), Themes.swatchLight(k)) },
+                    preview = { k -> waves.setPalette(palette(k)) },
                     onChoose = { Config.theme = it; waves.setPalette(palette()) },
                 ),
                 toggle("Vibrant Mode", icon("theme"), { Config.vibrant }, {
@@ -544,11 +547,18 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
                 ),
                 XItem(
                     title = "Wave Style", icon = icon("theme_wallpaper"),
-                    subtitle = { "Classic: the PSP's own waves. Modern: shining ribbons." },
-                    value = { if (Config.classicWaves) "Waves Classic" else "Waves Modern" },
-                    choices = { listOf("classic" to "Waves Classic", "modern" to "Waves Modern") },
-                    current = { if (Config.classicWaves) "classic" else "modern" },
-                    onChoose = { Config.classicWaves = it == "classic"; waves.classic = Config.classicWaves },
+                    subtitle = { "Original and Classic: the PSP's own. Modern: shining ribbons." },
+                    value = { WAVE_STYLES.firstOrNull { it.first == Config.waveStyle }?.second ?: "Waves Modern" },
+                    choices = { WAVE_STYLES }, current = { Config.waveStyle },
+                    preview = { waves.style = waveStyleNumber(it) },
+                    onChoose = { Config.waveStyle = it; waves.style = waveStyleNumber(it) },
+                ),
+                XItem(
+                    title = "Font", icon = icon("theme"),
+                    subtitle = { "The lettering of the menu" },
+                    value = { com.rudra.xmb.Fonts.label(Config.font, Config.ownFontFile.isFile) },
+                    choices = { com.rudra.xmb.Fonts.choices(Config.ownFontFile.isFile) }, current = { Config.font },
+                    onChoose = { k -> if (k == com.rudra.xmb.Fonts.PICK) pickFont() else { Config.font = k; applyFont() } },
                 ),
                 toggle("Wave Animation", icon("theme_wallpaper"), { Config.waveAnimation }, {
                     Config.waveAnimation = it; waves.animated = it
@@ -659,7 +669,31 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         ),
     )
 
-    private fun palette(): Themes.Palette = Themes.current(Config.theme).let { if (Config.vibrant) Themes.vivid(it) else it }
+    private fun palette(key: String = Config.theme): Themes.Palette = Themes.current(key).let { if (Config.vibrant) Themes.vivid(it) else it }
+
+    /** Theme Settings › Wave Style, as [Waves.style] takes it. */
+    private fun waveStyleNumber(key: String) = when (key) { "classic" -> 1; "original" -> 2; else -> 0 }
+
+    private fun applyFont() {
+        val f = com.rudra.xmb.Fonts.typeface(Config.font, Look.typeface, Config.ownFontFile)
+        xmb.setFont(f)
+        favView.setFont(f)
+        allView.setFont(f)
+        xmb.refresh()
+    }
+
+    /** Theme Settings › Font › Choose Font File: a copy of the player's font, if Java can read it. */
+    private fun pickFont() {
+        val f = pick(JFileChooser.FILES_ONLY, "Choose a font", FileNameExtensionFilter("Fonts", "ttf", "otf", "ttc")) ?: return
+        try {
+            java.awt.Font.createFont(java.awt.Font.TRUETYPE_FONT, f)
+            f.copyTo(Config.ownFontFile, overwrite = true)
+            Config.font = com.rudra.xmb.Fonts.OWN
+            applyFont()
+        } catch (e: Exception) {
+            xmb.showDialog("That file is not a font that can be used.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
 
     private fun sliderColour(hue: Float, shade: Float): Int {
         val sat = if (shade <= 0.5f) 1f else 1f - (shade - 0.5f) * 1.7f
@@ -1774,8 +1808,9 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         /** "1.0.8" in a release, "1.0-dev" in a build made on this PC (see desktop/build.gradle.kts). */
         val VERSION: String = App::class.java.getResource("/xmb-version.txt")?.readText()?.trim()?.ifEmpty { null } ?: "1.0-dev"
         private val DEBUG = System.getenv("XMB_DEBUG") != null
-        private const val CLOCK_AFTER_BOOT_MS = 2750L
-        private const val MENU_AFTER_BOOT_MS = 3450L
+        private const val CLOCK_AFTER_BOOT_MS = 0L
+        private val WAVE_STYLES = listOf("original" to "Original", "classic" to "Waves Classic", "modern" to "Waves Modern")
+        private const val MENU_AFTER_BOOT_MS = 650L
         private const val BOOT_HOLD_MS = 600L
         private const val BUBBLES_AFTER_START_MS = 6000L
 
