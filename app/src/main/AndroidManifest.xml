@@ -22,6 +22,8 @@
 
     <!-- Fetches PS1 and PS2 covers and screenshots when Game Pictures is set to Download. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Settings › System Update installs a newer release of this app (Android asks the player first). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Game › Android Apps lists every app on the device, not only the ones Android shows by default. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- Keeps the screen black over PPSSPP while it loads a game (only once the user allows it). -->

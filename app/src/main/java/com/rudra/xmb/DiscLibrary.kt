@@ -422,16 +422,13 @@ class DiscLibrary(
     @Volatile private var ssRestUntil = 0L
 
     private fun ssWanted(dir: File, meta: Meta, ss: ScreenScraper.Settings, skip: Set<String>): List<String> {
-        val kinds = arrayListOf(ICON, BACKDROP)
-        if (ss.movies) kinds += MOVIE
-        if (ss.music) kinds += MUSIC
+        // Only gameplay movies: pictures come from the other sources, and the music cut from a video's
+        // sound had the game's sound effects in it.
+        val kinds = if (ss.movies) listOf(MOVIE) else emptyList()
         return kinds.filter { it !in skip && wants(it) && !meta.manual(it) && file(dir, it) == null && !meta.tried(it, SS) }
     }
 
-    /**
-     * Fills what the game still lacks from ScreenScraper, one look-up per game: title screen, fan art,
-     * and its gameplay video, cut to a short movie and, from its sound, a music clip.
-     */
+    /** Fills in the game's movie from ScreenScraper, if it lacks one: its gameplay video, cut short. */
     private fun fetchScreenScraper(dir: File, meta: Meta, fileName: String, size: Long,
                                    search: String? = meta.search, skip: Set<String> = emptySet()) {
         val ss = screenScraper() ?: return
@@ -600,7 +597,7 @@ class DiscLibrary(
             } catch (e: Exception) {}
         }
         val ss = screenScraper()
-        if (ss != null && ScreenScraper.systemId(console) != null) {
+        if (ss != null && kind == MOVIE && ScreenScraper.systemId(console) != null) {
             asked++
             try {
                 val media = ScreenScraper.media(ss.login, console, game.fileName, game.size, meta.search ?: ebootSearch(game))
@@ -743,11 +740,12 @@ class DiscLibrary(
     // ---------------------------------------------------------------- the player's choices
 
     /** Copies the file at [uri] (named [name]) in as [kind] of [game], deleting the one before it. */
-    fun chooseFile(game: Game, kind: String, uri: Uri, name: String, done: (Boolean) -> Unit) = io.execute {
+    fun chooseFile(game: Game, kind: String, uri: Uri, name: String, clipStartMs: Long = 0L,
+                   clipSeconds: Int = MusicClip.SECONDS, done: (Boolean) -> Unit) = io.execute {
         val ok = try {
             val ext = name.substringAfterLast('.', "").lowercase()
             if (kind == MUSIC) {
-                saveClip(game.mediaDir, uri)
+                saveClip(game.mediaDir, uri, clipStartMs * 1000L, clipSeconds)
             } else if (kind == MOVIE && ext !in ANIMATED_PICTURES) {
                 // A video: like the PSP's ICON1, a short clip, not the whole thing.
                 replace(game.mediaDir, MOVIE, "mp4") { out ->
@@ -814,9 +812,9 @@ class DiscLibrary(
     }
 
     /** Saves a [MusicClip] of [uri] as the game's music, as the PSP keeps a short loop, not a whole song. */
-    private fun saveClip(dir: File, uri: Uri) {
+    private fun saveClip(dir: File, uri: Uri, startUs: Long = 0L, seconds: Int = MusicClip.SECONDS) {
         replace(dir, MUSIC, "m4a") { out ->
-            if (!MusicClip.make(ctx, uri, out)) throw java.io.IOException("This audio can't be read")
+            if (!MusicClip.make(ctx, uri, out, startUs, seconds)) throw java.io.IOException("This audio can't be read")
         }
     }
 

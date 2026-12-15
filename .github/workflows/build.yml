@@ -1,4 +1,4 @@
-name: Build APK
+name: Build
 
 on:
   push:
@@ -10,8 +10,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # to publish a Release for version tags
     steps:
       - uses: actions/checkout@v7
 
@@ -58,10 +56,66 @@ jobs:
           name: xmb-launcher-apk
           path: XMB-Launcher-*.apk
 
-      # Pushing a tag such as v1.0.0 publishes the APK as a GitHub Release.
+  # The PC version, as a Windows installer. Settings › System Update on the PC downloads it from the
+  # release (it looks for "Windows" in the file name) and runs it over the installed copy.
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # jpackage builds .exe installers with the WiX Toolset 3.
+      - name: Install WiX
+        run: choco install wixtoolset --version 3.14.1 -y --no-progress
+
+      - name: Build
+        shell: bash
+        env:
+          XMB_VERSION_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('dev-{0}', github.run_number) }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :desktop:installDist
+          # Windows installers need a plain number version: "v1.0.8" -> "1.0.8", test builds 1.0.0.
+          V=$(echo "${XMB_VERSION_NAME#v}" | sed 's/[^0-9.].*//')
+          [ -n "$V" ] || V=1.0.0
+          jpackage --type exe --name "XMB Launcher" --app-version "$V" --vendor "XMB Launcher" \
+            --description "The PSP's XMB menu for your PC games and emulators" \
+            --icon desktop/icon/xmb.ico --dest out \
+            --input "desktop/build/install/XMB Launcher/lib" --main-jar desktop.jar --main-class com.rudra.xmb.desktop.MainKt \
+            --add-modules java.desktop,java.xml,java.logging,java.naming,java.net.http,jdk.crypto.ec,jdk.charsets,jdk.zipfs,jdk.unsupported,jdk.jfr \
+            --java-options "--enable-preview --enable-native-access=ALL-UNNAMED -Xmx1g" \
+            --jlink-options "--strip-debug --no-man-pages --no-header-files" \
+            --win-per-user-install --win-menu --win-menu-group "XMB Launcher" --win-shortcut \
+            --win-upgrade-uuid 7465d973-c713-4f1b-83fa-6aec760a142d
+          mv out/*.exe "XMB-Launcher-Windows-$XMB_VERSION_NAME.exe"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xmb-launcher-windows
+          path: XMB-Launcher-Windows-*.exe
+
+  # Pushing a tag such as v1.0.0 publishes the APK and the Windows installer as a GitHub Release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build, windows ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: XMB-Launcher-*.apk
+          files: |
+            XMB-Launcher-*.apk
+            XMB-Launcher-Windows-*.exe
           generate_release_notes: true

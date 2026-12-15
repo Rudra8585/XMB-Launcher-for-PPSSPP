@@ -629,7 +629,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             return
         }
         val colX = colX()
-        if (sub != null && x < SUB_LEFT - 4f) { back(); return }
+        if (sub != null && x < (if (sub?.level?.gameList == true) SUB_LEFT - 4f else SUB_ITEM_X - 40f)) { back(); return }
         if (sub == null && abs(y - CAT_Y) < 30) {
             val i = ((x - colX) / CAT_SP + cat).roundToInt()
             if (i in cats.indices) {
@@ -645,7 +645,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         var best = -1
         var bestD = Float.MAX_VALUE
         for (i in list.indices) {
-            val iy = itemY(i - sel.toFloat(), game)
+            val iy = itemY(i - sel.toFloat(), game, sub != null)
             val half = if (i == sel) (if (game) 42f else 28f) else (if (game) 28f else 20f)
             val d = abs(y - iy)
             if (d < half && d < bestD) { best = i; bestD = d }
@@ -661,14 +661,18 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
     // ---------------------------------------------------------------- layout
 
-    private fun colX() = max(96f, vw * 0.233f)
+    private fun colX() = max(96f, vw * 0.229f)
 
-    /** Vertical center of an item [rel] places from the selected one. */
-    private fun itemY(rel: Float, game: Boolean): Float {
+    /**
+     * Vertical center of an item [rel] places from the selected one. The gaps are the PSP's: in a
+     * category the item above the selected one sits over the category icon, near the top edge; a
+     * sub level ([inSub]) spaces its items evenly.
+     */
+    private fun itemY(rel: Float, game: Boolean, inSub: Boolean = false): Float {
         val selY = SEL_Y
-        val gapBelow = if (game) 72f else 50f
-        val gapAbove = if (game) 74f else SEL_Y - CAT_Y + 44f
-        val spacing = if (game) 58f else 42f
+        val gapBelow = when { game -> 72f; inSub -> 55f; else -> 64f }
+        val gapAbove = when { game -> 74f; inSub -> 55f; else -> 119f }
+        val spacing = when { game -> 58f; inSub -> 55f; else -> 60f }
         return when {
             rel >= 1f -> selY + gapBelow + (rel - 1f) * spacing
             rel >= 0f -> selY + gapBelow * rel
@@ -829,8 +833,10 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
     private fun drawMain(c: Canvas) {
         val colX = colX()
-        // Opening a sub level slides the bar left until the category icon sits half off-screen.
-        val parentX = if (subShown?.level?.gameList == true) 0f else PARENT_X
+        // Opening a sub level slides the bar left. A game list pushes the category icon half off-screen;
+        // any other list leaves the parent column in view, its labels hidden, as the PSP does.
+        val gameSub = subShown?.level?.gameList == true
+        val parentX = if (gameSub) 0f else PARENT_X
         val shift = -depth * (colX - parentX)
         val fade = 1f - depth
 
@@ -848,7 +854,8 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
                 val r = placeOf(item, j) - category.anim
                 val y = itemY(r, false)
                 if (y < -40 || y > SCREEN_H + 40) continue
-                withLift(c, lifted(item), x, y) { dy -> drawItem(c, item, x, y + dy, r, catFade * fade) }
+                val a = if (gameSub) fade else lerp(1f, if (abs(r) < 0.5f) 1f else 0.5f, depth)
+                withLift(c, lifted(item), x, y) { dy -> drawItem(c, item, x, y + dy, r, catFade * a, labels = fade) }
             }
         }
 
@@ -861,10 +868,11 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             val size = lerp(43f, 49f, f)
             val current = i == cat
             drawIcon(c, cats[i].icon, x, CAT_Y, size, lerp(0.8f, 1f, f) * (if (current) 1f else fade))
-            if (f * fade > 0.01f) {
+            val labelA = f * (if (gameSub || !current) fade else 1f)
+            if (labelA > 0.01f) {
                 text.textSize = 12f
                 text.textAlign = Paint.Align.CENTER
-                textAlpha((f * fade * 255).toInt())
+                textAlpha((labelA * 255).toInt())
                 c.drawText(cats[i].title, x, CAT_Y + 31f, text)
             }
         }
@@ -876,8 +884,15 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             fill.shader = LinearGradient(5.5f, 0f, 11f, 0f,
                 intArrayOf(Color.argb(a, 255, 255, 255), Color.argb(a, 255, 255, 255), Color.argb(a / 5, 255, 255, 255)),
                 floatArrayOf(0f, 0.4f, 1f), Shader.TileMode.CLAMP)
+            // Beside the screen edge for a game list; between the two columns for any other list.
+            val tip = if (gameSub) 5.5f else SUB_ITEM_X - 37f
+            val base = if (gameSub) 11f else tip + 8f
+            val half = if (gameSub) 4.5f else 5.5f
+            if (!gameSub) fill.shader = LinearGradient(tip, 0f, base, 0f,
+                intArrayOf(Color.argb(a, 255, 255, 255), Color.argb(a, 255, 255, 255), Color.argb(a / 5, 255, 255, 255)),
+                floatArrayOf(0f, 0.4f, 1f), Shader.TileMode.CLAMP)
             arrow.reset()
-            arrow.moveTo(11f, SEL_Y - 4.5f); arrow.lineTo(5.5f, SEL_Y); arrow.lineTo(11f, SEL_Y + 4.5f); arrow.close()
+            arrow.moveTo(base, SEL_Y - half); arrow.lineTo(tip, SEL_Y); arrow.lineTo(base, SEL_Y + half); arrow.close()
             c.drawPath(arrow, fill)
             fill.shader = null
         }
@@ -900,28 +915,32 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         for (j in list.indices) {
             val item = list[j]
             val r = placeOf(item, j) - sub.anim
-            val y = itemY(r, sub.level.gameList)
+            val y = itemY(r, sub.level.gameList, true)
             if (y < -60 || y > SCREEN_H + 60) continue
             val px = if (sub.level.gameList) x + 72f else x
             withLift(c, lifted(item), px, y) { dy ->
-                if (sub.level.gameList) drawGame(c, item, x, y + dy, r, alpha) else drawItem(c, item, x, y + dy, r, alpha)
+                if (sub.level.gameList) drawGame(c, item, x, y + dy, r, alpha) else drawItem(c, item, x, y + dy, r, alpha, inSub = true)
             }
         }
     }
 
-    private fun drawItem(c: Canvas, item: XItem, x: Float, y: Float, rel: Float, alpha: Float) {
+    /**
+     * One menu entry. [labels] fades its text (the parent column keeps only its icons while a list is
+     * open); entries of a sub level ([inSub]) have smaller icons with their text closer, as on the PSP.
+     */
+    private fun drawItem(c: Canvas, item: XItem, x: Float, y: Float, rel: Float, alpha: Float, labels: Float = 1f, inSub: Boolean = false) {
         val f = (1f - abs(rel)).coerceIn(0f, 1f)
-        val size = lerp(29f, 34f, f)
+        val size = if (inSub) lerp(25f, 28f, f) else lerp(29f, 34f, f)
         item.icon?.let {
-            drawIconGlow(c, it, x, y, size, alpha * glowIn(f))
+            drawIconGlow(c, it, x, y, size, alpha * labels * glowIn(f))
             drawIcon(c, it, x, y, size, alpha * lerp(0.8f, 1f, f), item.plainIcon)
         }
-        val ta = alpha * lerp(0.82f, 1f, f)
+        val ta = alpha * labels * lerp(0.82f, 1f, f)
         if (ta <= 0.01f) return
         text.textAlign = Paint.Align.LEFT
         text.textSize = lerp(14f, 16f, f)
         textAlpha((ta * 255).toInt())
-        val tx = x + 32f
+        val tx = x + (if (inSub) 23f else 32f)
         val subtitle = if (f > 0.5f) item.subtitle?.invoke() else null
         if (subtitle == null) {
             c.drawText(item.title, tx, y + 5.5f, text)
@@ -1242,22 +1261,22 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     private fun drawClock(c: Canvas) {
         val now = Date()
         val str = (if (clock24) clockFmt24 else clockFmt12).format(now)
-        text.textSize = 12f
+        text.textSize = 14.5f
         text.textAlign = Paint.Align.RIGHT
         textAlpha(255)
         val level = batteryLevel()
-        val right = vw - 40f
+        // Battery, PSP style: an outlined cell with up to three bars, its tip on the left.
+        val bx = vw - 26f
+        val right = bx - 12f
         // Fast charging puts a small lightning bolt between the clock and the battery.
-        c.drawText(str, if (fastCharging) right - 10f else right, 22f, text)
-        // Battery, PSP style: outlined cell with up to three bars.
-        val bx = right + 8f
+        c.drawText(str, if (fastCharging) right - 10f else right, 17.2f, text)
         fill.style = Paint.Style.STROKE
-        fill.strokeWidth = 1.4f
+        fill.strokeWidth = 1.3f
         fill.color = Color.WHITE
         fill.setShadowLayer(2f, 0f, 0.5f, 0x88000000.toInt())
-        c.drawRoundRect(RectF(bx, 13f, bx + 22f, 24f), 1.5f, 1.5f, fill)
+        c.drawRoundRect(RectF(bx, 6.4f, bx + 21f, 17.6f), 1.2f, 1.2f, fill)
         fill.style = Paint.Style.FILL
-        c.drawRect(bx + 22f, 16f, bx + 24f, 21f, fill)
+        c.drawRect(bx - 2.6f, 9.6f, bx, 14.4f, fill)
         val bars = when {
             // Charging: the bars fill up one by one and start over, as on the PSP.
             charging -> ((System.nanoTime() / CHARGE_STEP_NS) % 4).toInt()
@@ -1266,8 +1285,9 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             level > 10 -> 1
             else -> 0
         }
-        for (i in 0 until bars) c.drawRect(bx + 2.5f + i * 6.5f, 15.5f, bx + 7.5f + i * 6.5f, 21.5f, fill)
-        if (fastCharging) drawBolt(c, bx - 6f, 18.5f)
+        // The bars fill from the right, away from the tip.
+        for (i in 0 until bars) c.drawRect(bx + 15f - i * 5.6f, 8.8f, bx + 19f - i * 5.6f, 15.2f, fill)
+        if (fastCharging) drawBolt(c, bx - 9f, 12f)
         fill.clearShadowLayer()
     }
 
@@ -1453,8 +1473,11 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         val w = min(vw - 200f, 300f)
         val left = vw / 2 - w / 2 + 36f
         val right = left + w
+        // Two sliders sit roomily between the title and the buttons; three (Volume) a little closer.
+        val first = if (d.sliders.size <= 2) 116f else 110f
+        val gap = if (d.sliders.size <= 2) 24f else 19f
         d.sliders.forEachIndexed { i, sl ->
-            val y = 116f + i * 24f
+            val y = first + i * gap
             val focused = d.row == i
             text.textAlign = Paint.Align.RIGHT
             text.textSize = 12f
@@ -1578,9 +1601,9 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         const val CAT_Y = 72f
         const val SEL_Y = 136f
         const val CAT_SP = 86f
-        const val PARENT_X = 14f // where the category icon sits while a sub level is open
+        const val PARENT_X = 49f // where the parent column sits while a list is open
         const val SUB_LEFT = 24f // left edge of a sub level's game icons
-        const val SUB_ITEM_X = 50f // centre of a sub level's item icons
+        const val SUB_ITEM_X = 130f // centre of a sub level's item icons
         const val POPUP_W = 170f
         private const val ICON_W = 144f
         private const val ICON_H = 80f

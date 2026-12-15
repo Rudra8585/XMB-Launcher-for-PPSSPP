@@ -17,6 +17,17 @@ class Prefs(ctx: Context) {
     private fun bool(key: String, def: Boolean) = sp.getBoolean(key, def)
     private fun setBool(key: String, v: Boolean) = sp.edit().putBoolean(key, v).apply()
 
+    /** Sound Settings › Volume, each 0..1 (1 is the loudness the app always had). */
+    var bgmVolume: Float
+        get() = sp.getFloat("bgmVolume", 1f)
+        set(v) = sp.edit().putFloat("bgmVolume", v).apply()
+    var gameMusicVolume: Float
+        get() = sp.getFloat("gameMusicVolume", 1f)
+        set(v) = sp.edit().putFloat("gameMusicVolume", v).apply()
+    var sfxVolume: Float
+        get() = sp.getFloat("sfxVolume", 1f)
+        set(v) = sp.edit().putFloat("sfxVolume", v).apply()
+
     /** Folders scanned for games. The first version kept a single folder under "folder". */
     var gameFolders: List<Uri>
         get() = sp.getString("folders", null)?.split('\n')?.filter { it.isNotEmpty() }?.map(Uri::parse)
@@ -212,6 +223,17 @@ class Prefs(ctx: Context) {
     var bgm: Boolean
         get() = bool("bgm", false)
         set(v) = setBool("bgm", v)
+    /** Theme Settings › Wave Style: the PSP's classic two bands, or the modern ribbons (the default). */
+    var classicWaves: Boolean
+        get() = bool("classicWaves", false)
+        set(v) = setBool("classicWaves", v)
+    /** System Settings › Check for Updates at Start: looks for a newer release once a day. */
+    var updateAtStart: Boolean
+        get() = bool("updateAtStart", true)
+        set(v) = setBool("updateAtStart", v)
+    var lastUpdateCheck: Long
+        get() = sp.getLong("lastUpdateCheck", 0L)
+        set(v) = sp.edit().putLong("lastUpdateCheck", v).apply()
     /** Saved Data Utility shows at the top of the Game menu (off by default). */
     var savedDataUtility: Boolean
         get() = bool("savedDataUtility", false)
@@ -252,7 +274,7 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
         pool.setOnLoadCompleteListener { _, sample, status ->
             if (status != 0) return@setOnLoadCompleteListener
             ready += sample
-            if (pending.remove(sample)) pool.play(sample, 1f, 1f, 1, 0, 1f)
+            if (pending.remove(sample)) { val v = prefs.sfxVolume; pool.play(sample, v, v, 1, 0, 1f) }
         }
         // Ids that share a file (confirm and cursor-up both use "up") share one loaded sample.
         val loaded = HashMap<String, Int>()
@@ -274,7 +296,8 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
         if (!prefs.sfx && !force) return
         val sample = ids[id] ?: return
         if (sample in ready) {
-            val stream = pool.play(sample, 1f, 1f, 1, 0, 1f)
+            val v = prefs.sfxVolume
+            val stream = pool.play(sample, v, v, 1, 0, 1f)
             if (id == Id.BOOT) bootStream = stream
         } else pending += sample
     }
@@ -306,8 +329,8 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
             val step = object : Runnable {
                 override fun run() {
                     val f = ((android.os.SystemClock.uptimeMillis() - begun) / fade.toFloat()).coerceIn(0f, 1f)
-                    bgmPlayer?.setVolume(BGM_VOLUME * f, BGM_VOLUME * f)
-                    if (bootStream != 0) pool.setVolume(bootStream, 1f - f, 1f - f)
+                    bgmPlayer?.setVolume(bgmLevel * f, bgmLevel * f)
+                    if (bootStream != 0) pool.setVolume(bootStream, (1f - f) * prefs.sfxVolume, (1f - f) * prefs.sfxVolume)
                     if (f < 1f) main.postDelayed(this, 40) else bootStream = 0
                 }
             }
@@ -315,7 +338,13 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
         }, startAt)
     }
 
-    fun setBgm(on: Boolean, startVolume: Float = BGM_VOLUME) {
+    private val bgmLevel get() = BGM_VOLUME * prefs.bgmVolume
+    private var ducked = false
+
+    /** After the Volume sliders move. */
+    fun applyBgmVolume() { if (!ducked) bgmPlayer?.setVolume(bgmLevel, bgmLevel) }
+
+    fun setBgm(on: Boolean, startVolume: Float = bgmLevel) {
         val music = pack.sound("bgm")
         if (on && bgmPlayer == null && music != null) {
             bgmPlayer = MediaPlayer().apply {
@@ -332,7 +361,8 @@ class Sfx(private val ctx: Context, private val pack: AssetPack, private val pre
 
     /** Lowers the background music while a game's SND0 plays. */
     fun duckBgm(duck: Boolean) {
-        val v = if (duck) 0f else 0.5f
+        ducked = duck
+        val v = if (duck) 0f else bgmLevel
         bgmPlayer?.setVolume(v, v)
     }
 
@@ -366,7 +396,7 @@ object Themes {
     // The PSP's "Original" theme changes color every month.
     val months = listOf(
         monthly("January", 0xC4C4C8), monthly("February", 0xD8B81E), monthly("March", 0x6DBB18),
-        monthly("April", 0xE07D9C), monthly("May", 0x1E9C2A), monthly("June", 0x9A61C8),
+        monthly("April", 0xE6728A), monthly("May", 0x1E9C2A), monthly("June", 0x9A61C8),
         monthly("July", 0x00ACB4), monthly("August", 0x0F63D5), monthly("September", 0x7A3FB3),
         monthly("October", 0xD49416), monthly("November", 0x8D5A2B), monthly("December", 0xC82121),
     )

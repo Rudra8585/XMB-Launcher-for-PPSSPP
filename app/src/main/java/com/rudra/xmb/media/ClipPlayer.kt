@@ -12,7 +12,8 @@ import java.io.File
  * Loops a game's music (.m4a) or icon movie (.mp4) made by [MediaShrink], with the same gentle fade in
  * and quick fade out as the PSP's own SND0 ([Snd0Player]).
  */
-class ClipPlayer {
+/** [level] is the Game Music volume, 0..1, read as the music plays. */
+class ClipPlayer(private val level: () -> Float = { 1f }) {
     private val handler = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
 
@@ -20,6 +21,7 @@ class ClipPlayer {
 
     fun playMusic(file: File) {
         stop()
+        muted = false
         val p = start(file) ?: return
         var v = 0f
         p.setVolume(0f, 0f)
@@ -27,7 +29,7 @@ class ClipPlayer {
             override fun run() {
                 if (player !== p) return
                 v = minOf(1f, v + 0.03f) // about a second, like Snd0Player
-                p.setVolume(v, v)
+                p.setVolume(v * level(), v * level())
                 if (v < 1f) handler.postDelayed(this, 33)
             }
         }
@@ -38,6 +40,7 @@ class ClipPlayer {
     fun playMovie(file: File, surface: Surface, onFirstFrame: (Int, Int) -> Unit) {
         stop()
         val p = MediaPlayer()
+        muted = true
         try {
             p.setDataSource(file.path)
             p.setSurface(surface)
@@ -55,6 +58,12 @@ class ClipPlayer {
             p.release()
         }
     }
+
+    /** After the Volume sliders move: music already playing follows. */
+    fun applyVolume() { if (!muted) try { player?.setVolume(level(), level()) } catch (e: Exception) {} }
+
+    /** Movies play silently: their fade-out must not make them heard. */
+    private var muted = false
 
     private fun start(file: File): MediaPlayer? {
         val p = MediaPlayer()
@@ -78,10 +87,11 @@ class ClipPlayer {
     fun stop() {
         val p = player ?: return
         player = null // also ends a fade-in still running for it
+        val loud = if (muted) 0f else level()
         val steps = 8
         for (i in 1..steps) {
             handler.postDelayed({
-                val v = 1f - i.toFloat() / steps
+                val v = (1f - i.toFloat() / steps) * loud
                 try { p.setVolume(v, v) } catch (e: Exception) {}
                 if (i == steps) p.release()
             }, Snd0Player.FADE_OUT_MS * i / steps)

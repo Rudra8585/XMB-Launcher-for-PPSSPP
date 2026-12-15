@@ -49,9 +49,9 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
 
     private val handler = Handler(Looper.getMainLooper())
     private val loader = Executors.newSingleThreadExecutor()
-    private val snd0 = Snd0Player()
+    private val snd0 = Snd0Player { prefs.gameMusicVolume }
     private val icon1 = PmfPlayer()
-    private val clip = ClipPlayer() // music and movies of games that don't carry PSP ones
+    private val clip = ClipPlayer { prefs.gameMusicVolume } // music and movies of games that don't carry PSP ones
     private val discLibraries = HashMap<Console, DiscLibrary>()
 
     /** The library for a console other than the PSP, made (and told how to report changes) on first use. */
@@ -150,6 +150,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
             force169 = prefs.screen169
         }
         waves = WaveView(this).apply {
+            setClassic(prefs.classicWaves)
             setPalette(palette())
             setAnimated(true)
         }
@@ -490,6 +491,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
      */
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (!started || intro != null || bootLocked) return true
+        clipEditor?.let { return it.onKey(event.keyCode, event) }
         val code = event.keyCode
         if (code == android.view.KeyEvent.KEYCODE_BUTTON_R1 || code == android.view.KeyEvent.KEYCODE_BUTTON_L1) {
             if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !xmb.hasDialog) {
@@ -517,6 +519,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
 
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
         if (!started || intro != null || bootLocked) return true
+        if (clipEditor != null) return super.dispatchTouchEvent(event)
         // Two fingers swiped sideways change tabs, like R1 / L1.
         when (event.actionMasked) {
             android.view.MotionEvent.ACTION_POINTER_DOWN -> if (event.pointerCount == 2 && !panelOpen()) {
@@ -867,6 +870,14 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                                 }
                             },
                         ),
+                        XItem(
+                            title = "Wave Style", icon = icon("theme_wallpaper"),
+                            subtitle = { "Classic: the PSP's own waves. Modern: shining ribbons." },
+                            value = { if (prefs.classicWaves) "Waves Classic" else "Waves Modern" },
+                            choices = { listOf("classic" to "Waves Classic", "modern" to "Waves Modern") },
+                            current = { if (prefs.classicWaves) "classic" else "modern" },
+                            onChoose = { prefs.classicWaves = it == "classic"; waves.setClassic(prefs.classicWaves) },
+                        ),
                         toggle("Wave Animation", icon("theme_wallpaper"), { waveAnimated }, {
                             waveAnimated = it; waves.setAnimated(it)
                         }),
@@ -891,6 +902,9 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                             if (!it) snd0.stop()
                         }),
                         toggle("XMB Background Music", icon("cat_music"), { prefs.bgm }, { prefs.bgm = it; sfx.setBgm(it) }),
+                        XItem(title = "Volume", icon = icon("sound"),
+                            subtitle = { "Background music, game music and sound effects" },
+                            action = { volumeSliders() }),
                         XItem(title = "Custom Sounds", icon = icon("sound"), subtitle = {
                             val n = AssetPack.SOUND_NAMES.count { pack.customSound(it.first) != null }
                             if (n == 0) "All default" else if (n == 1) "1 sound replaced" else "$n sounds replaced"
@@ -912,6 +926,8 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                             },
                         ),
                         toggle("Game Boot Animation", icon("umd"), { prefs.launchAnim }, { prefs.launchAnim = it }),
+                        toggle("Check for Updates at Start", icon("network_update"), { prefs.updateAtStart }, { prefs.updateAtStart = it },
+                            info = "Once a day, asks GitHub whether a newer version of XMB Launcher is out, and offers to update."),
                         toggle("Saved Data Utility", icon("memstick"), { prefs.savedDataUtility }, {
                             prefs.savedDataUtility = it
                             refreshGameMenu()
@@ -954,6 +970,12 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                             prefs.consoles.filter { it != Console.ANDROID }.map { c -> items.getOrPut(c) { emulatorItem(c) } }
                         }, emptyText = { "" })
                     }
+                ),
+                XItem(
+                    title = "System Update", icon = icon("network_update"),
+                    subtitle = { "Check for a newer version of XMB Launcher" },
+                    value = { "Version ${appVersion()}" },
+                    action = { checkForUpdate(manual = true) },
                 ),
                 XItem(
                     title = "System Information", icon = icon("psp"), sub = level(
@@ -1097,6 +1119,28 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                 else xmb.showDialog("That picture could not be used.", listOf("OK")) { xmb.closeDialog() }
                 xmb.refresh()
             }
+        }
+    }
+
+    // ------------------------------------------------------------ volume
+
+    /** Sound Settings › Volume: three sliders that act as they move; Cancel puts them back. */
+    private fun volumeSliders() {
+        val before = Triple(prefs.bgmVolume, prefs.gameMusicVolume, prefs.sfxVolume)
+        val ramp = { v: Float -> android.graphics.Color.rgb((40 + 215 * v).toInt(), (40 + 215 * v).toInt(), (40 + 215 * v).toInt()) }
+        val bgm = XSlider("Background Music", before.first, ramp)
+        val game = XSlider("Game Music", before.second, ramp)
+        val effects = XSlider("Sound Effects", before.third, ramp)
+        fun apply() {
+            val effectsMoved = effects.value != prefs.sfxVolume
+            prefs.bgmVolume = bgm.value; prefs.gameMusicVolume = game.value; prefs.sfxVolume = effects.value
+            sfx.applyBgmVolume(); clip.applyVolume()
+            if (effectsMoved) sfx.play(Sfx.Id.UP, force = true) // heard at the new loudness
+        }
+        xmb.showSliders("Volume", listOf(bgm, game, effects), onChange = { apply() }) { b ->
+            xmb.closeDialog()
+            if (b != 0) { bgm.value = before.first; game.value = before.second; effects.value = before.third; apply() }
+            xmb.refresh()
         }
     }
 
@@ -1396,7 +1440,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
             } catch (e: Exception) { false }
             runOnUiThread {
                 if (ok) { reloadSounds(); sfx.play(soundId(name) ?: Sfx.Id.OK, force = true) }
-                else xmb.showDialog("That file could not be used.\nChoose an OGG, MP3, WAV or FLAC file.", listOf("OK")) { xmb.closeDialog() }
+                else xmb.showDialog("That file could not be used.\nChoose a sound file, such as MP3, M4A, OGG, FLAC or WAV.", listOf("OK")) { xmb.closeDialog() }
             }
         }
     }
@@ -1551,6 +1595,140 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
     /** Nothing is required any more: each console asks for its emulator when one of its games starts. */
     private fun checkEmulator() {
         if (installDialogShown) { installDialogShown = false; xmb.closeDialog() }
+        autoCheckForUpdate()
+    }
+
+    // ------------------------------------------------------------ Settings › System Update
+
+    private var updateCheckedNow = false
+    private var updateBusy = false
+
+    /** At most once a day, once the menu is up: says so only when a newer release is out. */
+    private fun autoCheckForUpdate() {
+        if (updateCheckedNow || !prefs.updateAtStart || Updates.isTestBuild(appVersion())) return
+        if (System.currentTimeMillis() - prefs.lastUpdateCheck < 20 * 3600_000L) return
+        updateCheckedNow = true
+        checkForUpdate(manual = false)
+    }
+
+    /** Settings › System Update (manual), or the check at start: finds the newest release and offers it. */
+    private fun checkForUpdate(manual: Boolean) {
+        if (updateBusy) return
+        updateBusy = true
+        if (manual) xmb.showDialog("Checking for updates...", emptyList()) {}
+        Thread({
+            val r = Updates.latest()
+            runOnUiThread {
+                updateBusy = false
+                if (isFinishing) return@runOnUiThread
+                // The check at start never covers a dialog that's open, the boot, or a game being played:
+                // it's tried again the next time the menu comes up.
+                if (!manual && (r == null || xmb.hasDialog || !resumedNow || bootLocked || intro != null)) {
+                    updateCheckedNow = false
+                    return@runOnUiThread
+                }
+                if (!manual) prefs.lastUpdateCheck = System.currentTimeMillis()
+                if (manual) xmb.closeDialog()
+                offerUpdate(r, manual)
+            }
+        }, "update-check").start()
+    }
+
+    private fun offerUpdate(r: Updates.Release?, manual: Boolean) {
+        val cur = appVersion()
+        if (r == null) {
+            xmb.showDialog("The update server could not be reached.\nCheck the internet connection and try again.", listOf("OK")) { xmb.closeDialog() }
+            return
+        }
+        val apk = r.asset { it.endsWith(".apk") }
+        val test = Updates.isTestBuild(cur)
+        when {
+            apk == null -> if (manual) xmb.showDialog("Version ${r.version} has no Android download yet.\nYou have version $cur.", listOf("OK")) { xmb.closeDialog() }
+            !test && Updates.isNewer(r.version, cur) ->
+                xmb.showDialog("A new version of XMB Launcher is available.\nVersion ${r.version} (you have $cur)\nDo you want to update now?", listOf("Update", "Not Now")) { b ->
+                    xmb.closeDialog()
+                    if (b == 0) downloadUpdate(apk)
+                }
+            test && manual ->
+                xmb.showDialog("This is a test build ($cur).\nThe latest release is version ${r.version}.\nDo you want to install it?", listOf("Install", "Cancel"), selected = 1) { b ->
+                    xmb.closeDialog()
+                    if (b == 0) downloadUpdate(apk)
+                }
+            manual -> xmb.showDialog("XMB Launcher is up to date.\nVersion $cur", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    /** Downloads the release's APK, showing how far it has got, then hands it to Android's installer. */
+    private fun downloadUpdate(apk: Updates.Asset) {
+        if (updateBusy) return
+        updateBusy = true
+        val mb = if (apk.size > 0) " (%.1f MB)".format(apk.size / 1048576.0) else ""
+        xmb.showDialog("Downloading the update$mb...\n0%", emptyList()) {}
+        val out = java.io.File(cacheDir, "update/XMB-Launcher.apk")
+        Thread({
+            val ok = Updates.download(apk, out) { p ->
+                runOnUiThread { if (updateBusy) xmb.showDialog("Downloading the update$mb...\n$p%", emptyList()) {} }
+            }
+            runOnUiThread {
+                updateBusy = false
+                if (!ok) {
+                    out.delete()
+                    xmb.showDialog("The update could not be downloaded.\nCheck the internet connection and try again.", listOf("OK")) { xmb.closeDialog() }
+                } else {
+                    xmb.showDialog("Installing the update...", emptyList()) {}
+                    installUpdate(out)
+                }
+            }
+        }, "update-download").start()
+    }
+
+    private val updateStatus = object : android.content.BroadcastReceiver() {
+        override fun onReceive(ctx: android.content.Context, intent: Intent) {
+            val status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999)
+            when (status) {
+                // Android asks the player to confirm (and, the first time, to allow this app to install updates).
+                android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                    @Suppress("DEPRECATION")
+                    val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                    xmb.closeDialog()
+                    if (confirm != null) try { startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) {}
+                }
+                android.content.pm.PackageInstaller.STATUS_SUCCESS -> xmb.closeDialog()
+                else -> {
+                    try { unregisterReceiver(this) } catch (e: Exception) {}
+                    java.io.File(cacheDir, "update").deleteRecursively()
+                    if (status == android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED) { xmb.closeDialog(); return }
+                    xmb.showDialog("The update could not be installed.\n" +
+                        (intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""), listOf("OK")) { xmb.closeDialog() }
+                }
+            }
+        }
+    }
+
+    /** Installs [apk] over this app through a PackageInstaller session; Android shows its own confirmation. */
+    private fun installUpdate(apk: java.io.File) {
+        try {
+            val action = "$packageName.UPDATE_STATUS"
+            val filter = android.content.IntentFilter(action)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(updateStatus, filter, RECEIVER_NOT_EXPORTED)
+            else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(updateStatus, filter)
+            val installer = packageManager.packageInstaller
+            val params = android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setAppPackageName(packageName)
+            val id = installer.createSession(params)
+            installer.openSession(id).use { s ->
+                s.openWrite("XMB-Launcher.apk", 0, apk.length()).use { o ->
+                    apk.inputStream().use { it.copyTo(o) }
+                    s.fsync(o)
+                }
+                val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) android.app.PendingIntent.FLAG_MUTABLE else 0)
+                val pi = android.app.PendingIntent.getBroadcast(this, id, Intent(action).setPackage(packageName), flags)
+                s.commit(pi.intentSender)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("XMB", "Update install failed", e)
+            xmb.showDialog("The update could not be installed.", listOf("OK")) { xmb.closeDialog() }
+        }
     }
 
     override fun onLaunch(game: Game) {
@@ -1854,10 +2032,11 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
         }
         fun kindItem(kind: String, title: String, iconName: String, about: String): XItem {
             val music = kind == DiscLibrary.MUSIC
-            val choices = listOf(
-                XItem(
+            // Music has no online source: it comes from the Game Music Folder or a file you choose.
+            val choices = listOfNotNull(
+                if (music) null else XItem(
                     title = "Browse Online", icon = icon("network_update"),
-                    subtitle = { if (music) "The sound of ScreenScraper's gameplay videos" else "Choices from every source you're signed in to" },
+                    subtitle = { "Choices from every source you're signed in to" },
                     action = { browseOnline(game, kind) },
                 ),
                 XItem(
@@ -1926,11 +2105,11 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
     private fun browseOnline(game: Game, kind: String) {
         val lib = mediaLib(game.console) ?: return
         val ss = prefs.screenScraper() != null
-        val any = if (kind == DiscLibrary.MUSIC) ss
-            else ss || prefs.sgdbKey != null || ((kind == DiscLibrary.ICON || kind == DiscLibrary.BACKDROP) && artSources().isNotEmpty())
+        val any = if (kind == DiscLibrary.MUSIC) false
+            else if (kind == DiscLibrary.MOVIE) ss || prefs.sgdbKey != null
+            else prefs.sgdbKey != null || ((kind == DiscLibrary.ICON || kind == DiscLibrary.BACKDROP) && artSources().isNotEmpty())
         if (!any) {
             val which = when (kind) {
-                DiscLibrary.MUSIC -> "ScreenScraper"
                 DiscLibrary.MOVIE -> "SteamGridDB or ScreenScraper"
                 else -> "a source"
             }
@@ -1996,10 +2175,68 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                 if (c.moveToFirst()) c.getString(0) else null
             }
         } catch (e: Exception) { null } ?: "file"
+        if (kind == DiscLibrary.MUSIC) { openClipEditor(game, uri, name); return }
         lib.chooseFile(game, kind, uri, name) { ok ->
             if (ok) mediaChanged(game)
             else xmb.showDialog("That file could not be used.", listOf("OK")) { xmb.closeDialog() }
         }
+    }
+
+    /** Game Media › Music › Choose a File, once a song is picked: the screen that picks its part. */
+    private var clipEditor: MusicClipView? = null
+
+    private fun openClipEditor(game: Game, uri: Uri, name: String) {
+        val lib = mediaLib(game.console) ?: return
+        val durMs = try {
+            android.media.MediaMetadataRetriever().run {
+                try {
+                    setDataSource(this@MainActivity, uri)
+                    extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                } finally { release() }
+            }
+        } catch (e: Exception) { null }
+        if (durMs == null || durMs <= 0) {
+            xmb.showDialog("That file could not be used.\nChoose a sound file, such as MP3, M4A, OGG, FLAC or WAV.", listOf("OK")) { xmb.closeDialog() }
+            return
+        }
+        if (durMs < com.rudra.xmb.media.MusicClip.MIN_SECONDS * 1000L) {
+            xmb.showDialog("This music file is too short.\nIt needs to be at least ${com.rudra.xmb.media.MusicClip.MIN_SECONDS} seconds long.", listOf("OK")) { xmb.closeDialog() }
+            return
+        }
+        // The game's own music and the background music hush while the song is listened to.
+        stopPreview()
+        sfx.duckBgm(true)
+        fun close() {
+            clipEditor?.let { it.release(); root.removeView(it) }
+            clipEditor = null
+            sfx.duckBgm(false)
+        }
+        val listen = try {
+            val mp = android.media.MediaPlayer().apply { setDataSource(this@MainActivity, uri); prepare() }
+            object : MusicClipView.SongPlayer {
+                override fun play(ms: Long) { mp.seekTo(ms, android.media.MediaPlayer.SEEK_CLOSEST); mp.start() }
+                override fun pause() = mp.pause()
+                override val position get() = mp.currentPosition.toLong()
+                override fun release() = mp.release()
+            }
+        } catch (e: Exception) { null }
+        val view = MusicClipView(this, font, listen, name.substringBeforeLast('.'), durMs, { sfx.play(it) },
+            onDone = { startMs, seconds ->
+                close()
+                xmb.showDialog("Saving the music clip...", emptyList()) {}
+                lib.chooseFile(game, DiscLibrary.MUSIC, uri, name, startMs, seconds) { ok ->
+                    xmb.closeDialog()
+                    if (ok) mediaChanged(game)
+                    else xmb.showDialog("That file could not be used.", listOf("OK")) { xmb.closeDialog() }
+                }
+            },
+            onCancel = {
+                close()
+                hoverGame?.let { startHover(it) }
+            })
+        clipEditor = view
+        root.addView(view, android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
+        view.requestFocus()
     }
 
     /** Shows a game's new art: icons are loaded again, and its backdrop, music and movie restart. */
@@ -2088,7 +2325,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                                 prefs.ssUser = user
                                 prefs.ssPassword = pass
                                 xmb.refresh()
-                                xmb.showDialog("Signed in to ScreenScraper.\nMissing art, movies and music will be fetched from it.", listOf("OK")) { xmb.closeDialog() }
+                                xmb.showDialog("Signed in to ScreenScraper.\nMissing gameplay movies will be fetched from it.", listOf("OK")) { xmb.closeDialog() }
                                 rescanForArt()
                             }
                             false -> xmb.showDialog("ScreenScraper didn't accept that user name and password.", listOf("OK")) { xmb.closeDialog() }
@@ -2172,7 +2409,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
                 kindToggle("Icons", { prefs.artIcons }, { prefs.artIcons = it }, "Title screens and wide pictures, shown as each game's icon"),
                 kindToggle("Backdrops", { prefs.artBackdrops }, { prefs.artBackdrops = it }, "Fan art shown behind the menu while a game is selected"),
                 kindToggle("Movies", { prefs.artMovies }, { prefs.artMovies = it }, "Short gameplay clips that play in the icon (ScreenScraper, SteamGridDB)"),
-                kindToggle("Music", { prefs.artMusic }, { prefs.artMusic = it }, "A clip of each game's sound (ScreenScraper); a music folder match comes first"),
+                kindToggle("Music", { prefs.artMusic }, { prefs.artMusic = it }, "A song from your Game Music Folder, matched by name"),
             ),
         )
         val findNow = XItem(
@@ -2192,7 +2429,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
         )
         val ss = XItem(
             title = "ScreenScraper", icon = net,
-            subtitle = { "Gameplay movies, music, title screens and fan art" },
+            subtitle = { "Gameplay movies" },
             value = { if (!ScreenScraper.available) "Unavailable" else signedIn(prefs.ssUser != null) },
             sub = XLevel(items = {
                 if (!ScreenScraper.available) listOf(XItem(

@@ -14,19 +14,27 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * A game's music as the PSP keeps it: a short clip that loops in the menu. The first [SECONDS] of a
- * song are decoded, faded in and out so the loop doesn't click, and saved as high-quality AAC (.m4a).
+ * A game's music as the PSP keeps it: a short clip that loops in the menu. A part of a song (the first
+ * [SECONDS], or the part the player chose) is decoded, faded in and out so the loop doesn't click, and
+ * saved as high-quality AAC (.m4a).
  */
 object MusicClip {
     private const val TAG = "MusicClip"
     const val SECONDS = 20
-    private const val LENGTH_US = SECONDS * 1_000_000L
     private const val FADE_IN_US = 300_000L
     private const val FADE_OUT_US = 1_500_000L
     private const val BITRATE = 192_000
 
-    /** Writes the clip of [uri] to [out]. False if the song couldn't be read (an unsupported format). */
-    fun make(ctx: Context, uri: Uri, out: File): Boolean {
+    /** The shortest and longest clip the player can choose. */
+    const val MIN_SECONDS = com.rudra.xmb.MusicClipView.MIN_SECONDS
+    const val MAX_SECONDS = com.rudra.xmb.MusicClipView.MAX_SECONDS
+
+    /**
+     * Writes the clip of [uri] to [out]: [seconds] long, from [startUs] into the song. False if the song
+     * couldn't be read (an unsupported format).
+     */
+    fun make(ctx: Context, uri: Uri, out: File, startUs: Long = 0L, seconds: Int = SECONDS): Boolean {
+        val LENGTH_US = seconds * 1_000_000L
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -37,6 +45,7 @@ object MusicClip {
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
             } ?: return false
             extractor.selectTrack(track)
+            if (startUs > 0) extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             val inFormat = extractor.getTrackFormat(track)
             decoder = MediaCodec.createDecoderByType(inFormat.getString(MediaFormat.KEY_MIME)!!).apply {
                 configure(inFormat, null, null, 0); start()
@@ -78,7 +87,7 @@ object MusicClip {
                     val i = decoder.dequeueInputBuffer(5_000)
                     if (i >= 0) {
                         val n = extractor.readSampleData(decoder.getInputBuffer(i)!!, 0)
-                        if (n < 0 || extractor.sampleTime > LENGTH_US + 500_000) {
+                        if (n < 0 || extractor.sampleTime > startUs + LENGTH_US + 500_000) {
                             decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inputDone = true
                         } else {
                             decoder.queueInputBuffer(i, 0, n, extractor.sampleTime, 0); extractor.advance()
@@ -95,7 +104,11 @@ object MusicClip {
                             buf.position(info.offset); buf.limit(info.offset + info.size)
                             val pcm = ShortArray(info.size / 2)
                             buf.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
-                            val frames = min((pcm.size / inChannels / step).toLong(), total - made).toInt()
+                            // Sound from before the chosen start (the decoder begins at a sync point) is dropped.
+                            val available = pcm.size / inChannels
+                            val skip = if (made == 0L && info.presentationTimeUs < startUs)
+                                min(available.toLong(), (startUs - info.presentationTimeUs) * inRate / 1_000_000).toInt() else 0
+                            val frames = max(0L, min(((available - skip) / step).toLong(), total - made)).toInt()
                             val clip = ShortArray(frames * channels)
                             for (f in 0 until frames) {
                                 val at = made + f
@@ -104,12 +117,14 @@ object MusicClip {
                                     at >= fadeOutFrom -> max(0f, (total - at).toFloat() / (total - fadeOutFrom))
                                     else -> 1f
                                 }
-                                for (ch in 0 until channels) clip[f * channels + ch] = (pcm[f * step * inChannels + ch] * gain).toInt().toShort()
+                                for (ch in 0 until channels) clip[f * channels + ch] = (pcm[(skip + f * step) * inChannels + ch] * gain).toInt().toShort()
                             }
-                            pendingStart = made
-                            made += frames
-                            pending = clip
-                            pendingAt = 0
+                            if (frames > 0) { // nothing to encode from a piece that was all before the start
+                                pendingStart = made
+                                made += frames
+                                pending = clip
+                                pendingAt = 0
+                            }
                         }
                         decoder.releaseOutputBuffer(o, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || made >= total) decodeDone = true

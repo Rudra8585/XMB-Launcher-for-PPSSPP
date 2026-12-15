@@ -6,7 +6,8 @@ import android.media.AudioTrack
 import android.util.Log
 
 /** Loops a game's SND0.AT3 with the PSP-style fade in / fade out. */
-class Snd0Player {
+/** [level] is the Game Music volume, 0..1, read as the music plays (so the sliders act at once). */
+class Snd0Player(private val level: () -> Float = { 1f }) {
     companion object {
         const val FADE_OUT_MS = 160L
     }
@@ -60,14 +61,14 @@ class Snd0Player {
                 val (pcm, n) = dec.next()
                 if (n <= 0) break
                 volume = minOf(1f, volume + 0.03f) // ~1s fade in
-                track.setVolume(volume)
+                track.setVolume(volume * level())
                 track.write(pcm, 0, n * dec.channels)
             }
             // Quick fade out, timed rather than per decoded block so it is always over in FADE_OUT_MS:
             // short enough not to overlap what comes next, long enough not to click.
             val steps = 8
             for (i in steps - 1 downTo 0) {
-                track.setVolume(volume * i / steps)
+                track.setVolume(volume * level() * i / steps)
                 Thread.sleep(FADE_OUT_MS / steps)
             }
             track.pause()

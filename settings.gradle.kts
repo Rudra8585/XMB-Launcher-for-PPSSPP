@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "XMB-Launcher"
 include(":app")
+include(":desktop")

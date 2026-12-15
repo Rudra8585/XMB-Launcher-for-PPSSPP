@@ -52,17 +52,39 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
 
     fun customSound(name: String): File? = AUDIO.firstNotNullOfOrNull { File(soundDir, "$name.$it").takeIf { f -> f.isFile } }
 
-    /** Stores [input] as the sound [name]; [fileName] gives its type. False when it isn't a sound type. */
+    /**
+     * Stores [input] as the sound [name]. Any file Android can decode is taken: its type comes from
+     * [fileName], or from the sound inside when the name doesn't say. False when it holds no sound.
+     */
     fun setSound(name: String, fileName: String, input: java.io.InputStream): Boolean {
-        val ext = fileName.substringAfterLast('.', "").lowercase().let { if (it == "oga" || it == "opus") "ogg" else it }
-        if (ext !in AUDIO) return false
         soundDir.mkdirs()
         val tmp = File(soundDir, "$name.tmp")
         tmp.outputStream().use { input.copyTo(it) }
-        if (tmp.length() == 0L) { tmp.delete(); return false }
+        val mime = audioMime(tmp)
+        if (tmp.length() == 0L || mime == null) { tmp.delete(); return false }
+        val named = fileName.substringAfterLast('.', "").lowercase().let { if (it == "oga" || it == "opus") "ogg" else it }
+        val ext = named.takeIf { it in AUDIO } ?: when {
+            mime == "audio/mpeg" -> "mp3"
+            mime == "audio/flac" -> "flac"
+            mime == "audio/vorbis" || mime == "audio/opus" -> "ogg"
+            mime == "audio/raw" -> "wav"
+            mime.startsWith("audio/3gpp") || mime == "audio/amr-wb" -> "amr"
+            else -> "m4a"
+        }
         removeSound(name)
         return tmp.renameTo(File(soundDir, "$name.$ext"))
     }
+
+    /** The type of the first sound track in [f], or null if Android finds none it can play. */
+    private fun audioMime(f: File): String? = try {
+        val x = android.media.MediaExtractor()
+        try {
+            x.setDataSource(f.path)
+            (0 until x.trackCount).firstNotNullOfOrNull { i ->
+                x.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME)?.takeIf { it.startsWith("audio/") }
+            }
+        } finally { x.release() }
+    } catch (e: Exception) { null }
 
     fun removeSound(name: String) = AUDIO.forEach { File(soundDir, "$name.$it").delete() }
 
@@ -219,7 +241,7 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
     companion object {
         private const val MARKER = ".imported"
         private const val FONT = "font.ttf"
-        private val AUDIO = listOf("ogg", "flac", "wav", "mp3")
+        private val AUDIO = listOf("ogg", "flac", "wav", "mp3", "m4a", "aac", "amr", "3gp", "mp4", "webm", "mkv")
 
         /** Icon file names (.png) the menu uses. */
         val ICONS = setOf(
