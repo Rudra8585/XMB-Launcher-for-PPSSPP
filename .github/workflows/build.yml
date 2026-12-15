@@ -70,9 +70,20 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      # jpackage builds .exe installers with the WiX Toolset 3.
-      - name: Install WiX
-        run: choco install wixtoolset --version 3.14.1 -y --no-progress
+      # jpackage builds .exe installers with the WiX Toolset 3. The runner image comes with it; it is
+      # only installed when missing, and its bin folder put on the PATH either way.
+      - name: Find WiX
+        shell: pwsh
+        run: |
+          $find = { Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset v3*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          $candle = & $find
+          if (-not $candle) {
+            choco install wixtoolset --version 3.14.1 -y --no-progress
+            $candle = & $find
+          }
+          if (-not $candle) { throw "WiX Toolset 3 not found" }
+          Write-Host "WiX: $($candle.DirectoryName)"
+          $candle.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Build
         shell: bash
