@@ -716,7 +716,9 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
 
     // ---------------------------------------------------------------- layout
 
-    private fun colX() = max(96f, vw * 0.229f)
+    // Where the PSP puts it (0.229 of its width), measured on a 16:9 screen at most: on wider phones the
+    // menu keeps the same place as on a 16:9 PC screen, rather than drifting right with the extra width.
+    private fun colX() = max(96f, min(vw, SCREEN_H * 16f / 9f) * 0.229f)
 
     /**
      * Vertical center of an item [rel] places from the selected one. The gaps are the PSP's: in a
