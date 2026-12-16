@@ -52,18 +52,41 @@ class Waves {
     private val thread = Thread({ loop() }, "waves").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1; start() }
 
     fun setPalette(p: Themes.Palette) {
-        target = floatArrayOf(*rgb(p.c0), *rgb(p.c1), *rgb(p.c2), *rgb(p.k[4]), *rgb(p.k[5]), *rgb(p.k[6]), *rgb(p.k[7]), *rgb(p.k[8]), *rgb(p.k[9]))
+        target = floatArrayOf(*rgb(p.c0), *rgb(p.c1), *rgb(p.c2), *rgb(p.k[4]), *rgb(p.k[5]), *rgb(p.k[6]), *rgb(p.k[7]), *rgb(p.k[8]), *rgb(p.k[9]),
+            *rgb(p.o[0]), *rgb(p.o[1]), *rgb(p.o[2]), *rgb(p.o[3]), *rgb(p.o[4]), *rgb(p.o[5]), *rgb(p.o[6]), *rgb(p.o[7]), *rgb(p.o[8]))
         wake()
     }
 
     /** Starts the power-on scene [holdSeconds] from now; until then the screen is held black. */
-    fun startBoot(holdSeconds: Float = 0f) { bootStart = System.nanoTime() + (holdSeconds * 1e9f).toLong(); wake() }
+    fun startBoot(holdSeconds: Float = 0f) {
+        bootRun = -(holdSeconds * 1e9f).toLong()
+        bootTick = 0L
+        bootSeconds = -holdSeconds / com.rudra.xmb.WaveShader.BOOT_PACE
+        bootStart = System.nanoTime()
+        wake()
+    }
+
+    // The power-on scene's clock counts only time the waves are drawn in: a slow frame (the graphics card
+    // setting up, the window appearing) pauses it, rather than the lines leaping ahead when they show.
+    @Volatile private var bootRun = 0L
+    @Volatile private var bootTick = 0L
+
+    /** Seconds into the power-on scene as last drawn (negative while held black), or a large value after. */
+    @Volatile var bootSeconds = DONE
+        private set
 
     fun finishBoot() { bootStart = 0L; wake() }
 
     val booting get() = bootStart != 0L
 
     /** How many frames have been finished: a new one means the screen should be redrawn. */
+    /** Called on the waves' thread as each new frame is ready. */
+    @Volatile var onFrame: (() -> Unit)? = null
+    /** One refresh of the screen: the power-on scene is drawn once per refresh. */
+    private val refreshNs: Long = try {
+        val hz = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.displayMode.refreshRate
+        if (hz in 30..360) 1_000_000_000L / hz else 16_666_667L
+    } catch (e: Exception) { 16_666_667L }
     @Volatile var frames = 0L
         private set
 
@@ -92,6 +115,9 @@ class Waves {
         g.transform = t
     }
 
+    /** The frame [renderOnce] made (for the bench). */
+    fun lastFrame(): BufferedImage? = back
+
     /** Renders one frame now, on the calling thread (for timing). */
     fun renderOnce(w: Int, h: Int) {
         var im = back
@@ -116,10 +142,13 @@ class Waves {
                 back = front
                 front = im
                 frames++
+                // Shown at once: waiting for the window's own timer, on a beat of its own, repeats some
+                // frames and drops others, a stutter most visible in the power-on scene.
+                onFrame?.invoke()
                 val easing = !colorsSettled()
                 // As on the phone: the power-on scene at full rate, the resting waves 30 times a second.
                 val interval = when {
-                    bt < DONE -> 16_000_000L
+                    bt < DONE -> refreshNs
                     animated || easing -> 33_000_000L
                     else -> 1_000_000_000L
                 }
@@ -145,10 +174,17 @@ class Waves {
     }
 
     private fun bootTime(): Float {
-        val s = bootStart
-        if (s == 0L) return DONE
-        val t = (System.nanoTime() - s) / 1e9f
+        if (bootStart == 0L) { bootSeconds = DONE; return DONE }
+        val now = System.nanoTime()
+        val last = bootTick
+        val gap = if (last == 0L) 0L else now - last
+        // At most three frames' worth per frame; a long sleep (the window hidden) counts in full.
+        val step = if (gap > 1_000_000_000L) gap else minOf(gap, 3 * maxOf(refreshNs, 8_000_000L))
+        bootTick = now
+        bootRun += step
+        val t = bootRun / 1e9f / com.rudra.xmb.WaveShader.BOOT_PACE
         if (t > BOOT_SECONDS) bootStart = 0L
+        bootSeconds = t
         return t
     }
 
@@ -193,17 +229,31 @@ class Waves {
 
         // Everything that depends only on the column, as the phone's vertex shader works it out.
         val s = settle(bt)
-        val morph = smooth(2.45f, 2.9f, bt)
-        val appear = smooth(0f, 0.15f, bt)
-        val lineVis = appear * (1f - morph)
-        // The black lifts from the bottom up (the shader's veil): the top, last to clear, stands for the frame.
-        fun veilAt(v: Float) = 1f - smooth(mix(2.75f, 2.38f, v * v), mix(3.45f, 2.9f, v * v * v), bt)
-        val veil = veilAt(0f)
-        val haze = smooth(1.6f, 2.1f, bt) * (1f - morph)
+        val morph = smooth(2.44f, 2.72f, bt)
+        // The lines fade in slowly from black over the first second, starting gently (the shader's appear).
+        val fx = (bt / 1.0f).coerceIn(0f, 1f)
+        val appear = fx * fx * fx * (fx * (fx * 6f - 15f) + 10f)
+        val cy = LINE_Y // where the lines run, in every style
+        // How far the waves have run ahead while they burst (the shader's race()).
+        val rx = ((bt - 2.45f) / 1.0f).coerceIn(0f, 1f)
+        val race = 5f * (rx - sin(6.2832f * rx) / 6.2832f) - 5f
+        val lineVis = appear * (1f - smooth(2.46f, 2.6f, bt)) // gone by 2.6 s, curled into the waves
+        // The burst, as in the shader: the waves fill the screen dimly (a fifth as bright up top, three
+        // quarters at the bottom), then all of it brightens together from 2.93 s to 3.45 s.
+        val burst = smooth(2.44f, 2.66f, bt) // overall; each row's own is burstAt()
+        // The burst lights the band round the lines first and spreads up and down at six screens a second.
+        fun burstAt(v: Float) = smooth(0f, 0.16f, (bt - 2.47f) * 6f - abs(v - cy))
+        val lift = smooth(2.93f, 3.45f, bt)
+        val veil = 1f - lift
+        fun shadeAt(v: Float) = mix(0.2f + 0.58f * v * v, 1f, lift)
+        val swing = 1f + 1.2f * (1f - lift) * burst
+        val broad = 1f + 2.5f * (1f - lift) * burst
+        val glowShade = mix(0.7f, 1f, lift)
+        val haze = smooth(1.6f, 2.1f, bt) * (1f - smooth(2.46f, 2.6f, bt))
         // The bundle of hairlines (the shader's): they start a fifth closer together and spread slowly.
         val spread = mix(0.8f, 1f, (bt / 2.35f).coerceIn(0f, 1f))
-        val upperY = LINE_Y - LINES[0][0] * spread
-        val lowerY = LINE_Y + LINES[5][0] * spread
+        val upperY = cy - LINES[0][0] * spread
+        val lowerY = cy + LINES[5][0] * spread
         val ribbonK = floatArrayOf(morph, morph, morph * morph, morph * morph)
         val pos = Array(5) { FloatArray(w) }   // where each ribbon (Classic: each edge) crosses the column, 0..1 down the screen
         val shim = Array(4) { FloatArray(w) }  // its rim's brightness there, times its strength
@@ -218,9 +268,9 @@ class Waves {
             if (orig) {
                 // Original: the shader's two soft layers.
                 val k = 1f - s
-                val t = time - 7f * k * k
+                val t = time + race
                 val q = ORIGINAL
-                val e1 = q[0] + (1f + 2.4f * k) * (q[1] * sin(6.2832f * u / q[2] + q[3] * t + q[4]) + q[5] * sin(6.2832f * u / q[6] + q[7] * t + q[8]))
+                val e1 = q[0] + (1f + 3.4f * k) * (q[1] * sin(6.2832f * u / q[2] + q[3] * t + q[4]) + q[5] * sin(6.2832f * u / q[6] + q[7] * t + q[8]))
                 val e2 = e1 + 0.045f + 0.025f * sin(6.2832f * u / 1.6f + 0.12f * t + 2.4f)
                 pos[0][x] = mix(upperY, e1, morph)
                 pos[1][x] = mix(lowerY, e2, morph)
@@ -230,19 +280,19 @@ class Waves {
                 // Waves Classic: the shader's rim() edges, swelling while unsettled. Even ones grow from the
                 // upper line, odd ones (and the fifth) from the lower one.
                 val k = 1f - s
-                val t = time - 7f * k * k
+                val t = time + race
                 for (e in 0 until 5) {
                     val q = CLASSIC[e]
-                    val r = q[0] + (1f + 2.4f * k) * (q[1] * sin(6.2832f * u / q[2] + q[3] * t + q[4]) + q[5] * sin(6.2832f * u / q[6] + q[7] * t + q[8]))
+                    val r = q[0] + (1f + 3.4f * k) * (q[1] * sin(6.2832f * u / q[2] + q[3] * t + q[4]) + q[5] * sin(6.2832f * u / q[6] + q[7] * t + q[8]))
                     pos[e][x] = mix(if (e % 2 == 0 && e < 4) upperY else lowerY, r, morph)
                 }
                 continue
             }
             for (fi in 0 until 4) {
-                val r = mix(if (fi % 2 == 0) upperY else lowerY, ribbon(xx, fi.toFloat(), s, time), morph)
+                val r = mix(if (fi % 2 == 0) upperY else lowerY, ribbon(xx, fi.toFloat(), s, time + race), morph)
                 pos[fi][x] = r
                 shim[fi][x] = (0.55f + 0.45f * sin(xx * 1.3f - time * 0.21f + fi * 1.9f)) * 0.35f * ribbonK[fi]
-                sheetCol[fi][x] = exp(r * (9f - fi)) * 0.07f * (1f - veil) * ribbonK[fi]
+                sheetCol[fi][x] = exp(r * (9f - fi)) * 0.07f * ribbonK[fi]
             }
         }
         if (lineVis > 0f) for (x in 0 until w) {
@@ -250,10 +300,10 @@ class Waves {
             val left = smooth(0.7f, 0.05f, u)
             for (i in LINES.indices) {
                 val q = LINES[i]
-                metals[i][x] = metal(u, bt, 1f, q[5], q[6], q[7]) * q[2] * (if (q[3] > 0f) left else 1f) * lineVis
+                metals[i][x] = metal(u, bt, q[5], q[6], q[7]) * q[2] * (if (q[3] > 0f) left else 1f) * lineVis
             }
         }
-        val lineY = FloatArray(LINES.size) { i -> if (i == 0 || i == 5) 0f else LINE_Y + LINES[i][0] * (if (i < 3) -spread else spread) }
+        val lineY = FloatArray(LINES.size) { i -> if (i == 0 || i == 5) 0f else cy + LINES[i][0] * (if (i < 3) -spread else spread) }
         val hf = h.toFloat()
         val sheetRow = Array(4) { fi -> FloatArray(h) { y -> exp(-((y + 0.5f) / hf) * (9f - fi)) } } // ...and exp(-v·k) per row
         val c = colors.copyOf()
@@ -261,7 +311,7 @@ class Waves {
         val th = if (psp) FloatArray(3) { (c[9 + it] + c[12 + it]) * 0.5f } else FloatArray(3) { (c[it] + c[3 + it]) * 0.5f }
         val gc = smooth(0.9f, 1.9f, bt)
         val glowR = mix(0.6f, th[0], gc); val glowG = mix(0.6f, th[1], gc); val glowB = mix(0.6f, th[2], gc)
-        val rise = sqrt((bt / 2.3f).coerceIn(0f, 1f))
+        val rise = sqrt((bt / 2.3f).coerceIn(0f, 1f)) * smooth(0f, 0.8f, bt) // eased in from black
         val lc = smooth(1.1f, 1.7f, bt)
         val tint = if (psp) FloatArray(3) { mix(th[it], 1f, 0.3f) } else FloatArray(3) { minOf((c[3 + it] + c[6 + it]) * 0.5f * 1.25f, 1f) }
         val lineR = mix(0.91f, tint[0], lc)
@@ -287,6 +337,16 @@ class Waves {
         fun backdrop(y: Int, x: Int, v: Float, dkRow: Float, out: FloatArray) {
             val u = (x + 0.5f) / w
             var r: Float; var gr: Float; var bl: Float
+            if (orig) {
+                // Original's backdrop (the shader's originalBack()).
+                val sx = ((u - 0.18f) / 0.82f).coerceIn(0f, 1f)
+                for (i in 0 until 3) {
+                    val l = if (v < 0.5f) mix(c[27 + i], c[33 + i], v / 0.5f) else mix(c[33 + i], c[39 + i], ((v - 0.5f) / 0.5f).coerceAtMost(1f))
+                    val r = if (v < 0.5f) mix(c[30 + i], c[36 + i], v / 0.5f) else mix(c[36 + i], c[42 + i], ((v - 0.5f) / 0.5f).coerceAtMost(1f))
+                    out[i] = mix(l, r, sx)
+                }
+                return
+            }
             if (psp) {
                 // The PSP's backdrop (the shader's pspBack()): its four measured colours blended.
                 val sx = smooth(0.15f * v, 0.15f * v + 0.82f, u)
@@ -294,8 +354,6 @@ class Waves {
                 fun ch(i: Int) = if (v < 0.56f) mix(row(9, i), row(15, i), ((v - 0.03f) / 0.53f).coerceIn(0f, 1f))
                     else mix(row(15, i), row(21, i), (v - 0.56f) / 0.42f)
                 r = ch(0); gr = ch(1); bl = ch(2)
-            val vl = if (veil > 0f) veilAt(v) else 0f
-            if (vl > 0f) { r = mix(r, glowR * dkRow, vl); gr = mix(gr, glowG * dkRow, vl); bl = mix(bl, glowB * dkRow, vl) }
                 out[0] = r; out[1] = gr; out[2] = bl
                 return
             }
@@ -309,35 +367,47 @@ class Waves {
             }
             val l = lightMap[y * w + x]
             r += l; gr += l; bl += l
-            val vl = if (veil > 0f) veilAt(v) else 0f
-            if (vl > 0f) { r = mix(r, glowR * dkRow, vl); gr = mix(gr, glowG * dkRow, vl); bl = mix(bl, glowB * dkRow, vl) }
             out[0] = r; out[1] = gr; out[2] = bl
         }
 
         /** Waves Classic: how much white the edges lay over (x, v), 0..0.85 (the shader's classicEdge()). */
-        val core = maxOf(1.6f / hf, 0.003f)
+        val core = maxOf(1.3f / hf, 0.0015f)
         fun bandAlpha(x: Int, v: Float): Float {
             val u = (x + 0.5f) / w
             var a = 0f
             for (e in 0 until 5) {
                 val d = v - pos[e][x]
                 val ad = abs(d)
+                // Crisp on one side, glowing off on the other: below for the upper line's waves (0, 2),
+                // above for the lower one's.
+                val s = if (e % 2 == 0 && e < 4) d else -d
                 var t = 0f
-                if (ad < core * 12f) t += fexp(ad / core) * 0.5f * (0.6f + 0.4f * u)
-                if (ad < 0.3f) t += fexp(ad / 0.018f) * 0.08f
-                if (d > 0f) t += fexp(minOf(d / CLASSIC[e][10], 24f)) * 0.05f
+                if (ad < core * 12f) t += fexp(ad / core) * 0.3f * (0.8f + 0.2f * u)
+                t += if (s >= 0f) fexp(minOf(s / (0.016f * (if (e < 3) broad else 1f)), 24f)) * 0.4f + fexp(minOf(s / 0.09f, 24f)) * 0.04f
+                else if (-s < core * 12f) fexp(-s / core) * 0.4f else 0f
                 a += t * CLASSIC[e][9]
             }
-            return (a * morph).coerceIn(0f, 0.85f)
+            return (a * swing * morph).coerceIn(0f, 0.85f)
         }
 
         /** Original: how much white its two layers lay over (x, v) (the shader's originalLayer()). */
         fun layerAlpha(x: Int, v: Float): Float {
-            fun layer(d: Float) = smooth(-0.006f, 0.006f, d) * (0.14f + 0.33f * (d / 0.6f).coerceIn(0f, 1f))
-            return (1f - (1f - layer(v - pos[0][x])) * (1f - layer(v - pos[1][x]))) * morph
+            fun layer(d: Float) = smooth(-0.004f, 0.004f, d) * (0.19f + 0.32f * (d / 0.35f).coerceIn(0f, 1f))
+            return minOf((1f - (1f - layer(v - pos[0][x])) * (1f - layer(v - pos[1][x]))) * morph * swing, 0.85f)
         }
 
         fun whiteAt(x: Int, v: Float) = if (orig) layerAlpha(x, v) else bandAlpha(x, v)
+
+        /** Original: the light its two sheets add at (x, v) (the shader's sheet and rim), into [out]. */
+        fun sheets(x: Int, v: Float, out: FloatArray): Boolean {
+            val a1 = smooth(-0.003f, 0.003f, v - pos[0][x])
+            val a2 = smooth(-0.003f, 0.003f, v - pos[1][x])
+            if (a1 + a2 < 0.001f) return false
+            val rim = (1f - ((v - pos[1][x]) / 0.0556f).coerceIn(0f, 1f)) * a2
+            val k = morph * minOf(swing, 1.6f)
+            for (i in 0 until 3) out[i] = ((c[45 + i] - 128f / 255f) * 0.5f * (a1 + a2) + (c[48 + i] - 128f / 255f) * rim) * k
+            return true
+        }
 
         /** The ribbons' light at (x, v): sheet below, a sharp rim and a soft glow; 0 far from all of them. */
         fun ribbonLight(x: Int, y: Int, v: Float): Float {
@@ -375,6 +445,17 @@ class Waves {
                 val row = y * w
                 if (y < firstLit || !ribbons) { System.arraycopy(base, row, px, row, w); return@forEach }
                 val v = (y + 0.5f) / hf
+                if (orig) {
+                    val so = FloatArray(3)
+                    for (x in 0 until w) {
+                        val p = base[row + x]
+                        if (!sheets(x, v, so)) { px[row + x] = p; continue }
+                        val dz = BAYER[(y and 3) * 4 + (x and 3)] - 0.5f
+                        fun ch(c: Int, t: Float) = (c + t * outScale * 255f + dz).toInt().coerceIn(0, 255)
+                        px[row + x] = (ch((p shr 16) and 255, so[0]) shl 16) or (ch((p shr 8) and 255, so[1]) shl 8) or ch(p and 255, so[2])
+                    }
+                    return@forEach
+                }
                 if (psp) {
                     val full = outScale * 255f
                     for (x in 0 until w) {
@@ -401,39 +482,65 @@ class Waves {
         }
 
         // The power-on scene: everything changes every frame.
+        // While dim, the waves shine out of the backdrop in a pale tint of the colour (the shader's white).
+        val wR = mix(th[0] * 0.45f + 0.55f, 1f, lift) * glowShade
+        val wG = mix(th[1] * 0.45f + 0.55f, 1f, lift) * glowShade
+        val wB = mix(th[2] * 0.45f + 0.55f, 1f, lift) * glowShade
         IntStream.range(0, h).parallel().forEach { y ->
             val v = (y + 0.5f) / hf
             val row = y * w
             val lit = y >= firstLit
             val dkRow = rise * 0.34f * Math.pow(smooth(0.5f, 1f, v).toDouble(), 2.25).toFloat()
-            val hz = if (haze > 0f) exp(-abs(v - LINE_Y) / 0.035f) * 0.3f * haze else 0f
+            val hz = if (haze > 0f) exp(-abs(v - cy) / 0.035f) * 0.3f * haze else 0f
+            val sh = shadeAt(v)
+            val br = burstAt(v)
             val o = FloatArray(3)
             for (x in 0 until w) {
-                backdrop(y, x, v, dkRow, o)
-                var r = o[0]; var gr = o[1]; var bl = o[2]
-                if (hz > 0f) { r += tint[0] * hz; gr += tint[1] * hz; bl += tint[2] * hz }
-                if (lit) {
-                    if (lineVis > 0f) {
-                        // The bundle of hairlines; the two main ones are where the waves grow from.
-                        var a = 0f; var ab = 0f
-                        for (i in LINES.indices) {
-                            val ly = when (i) { 0 -> pos[0][x]; 5 -> pos[1][x]; else -> lineY[i] }
-                            val d = abs(v - ly) * hf
-                            if (d >= 60f) continue
-                            val k = (fexp(d / LINES[i][1]) + fexp(d / 7f) * 0.12f) * metals[i][x]
-                            if (LINES[i][4] > 0f) ab += k else a += k
+                // Before the burst: black and the glow from the bottom. The haze and the hairlines lie over
+                // both it and the burst (or), so the lines never blink out.
+                val pr = glowR * dkRow; val pg = glowG * dkRow; val pb = glowB * dkRow
+                var or = 0f; var og = 0f; var ob = 0f
+                if (hz > 0f) { or += tint[0] * hz; og += tint[1] * hz; ob += tint[2] * hz }
+                if (lit && lineVis > 0f) {
+                    // The bundle of hairlines; the two main ones are where the waves grow from.
+                    var a = 0f; var ab = 0f
+                    for (i in LINES.indices) {
+                        // Each bends with the main line beside it (the shader's shU, shM, shL).
+                        val shU = pos[0][x] - upperY
+                        val shL = pos[1][x] - lowerY
+                        val ly = when (i) {
+                            0 -> pos[0][x]; 5 -> pos[1][x]
+                            1, 2 -> lineY[i] + shU
+                            3, 4 -> lineY[i] + 0.5f * (shU + shL)
+                            else -> lineY[i] + shL
                         }
-                        r += lineR * a + blue[0] * ab; gr += lineG * a + blue[1] * ab; bl += lineB * a + blue[2] * ab
+                        val d = abs(v - ly) * hf
+                        if (d >= 60f) continue
+                        val k = (fexp(d / LINES[i][1]) + fexp(d / 7f) * 0.12f) * metals[i][x]
+                        if (LINES[i][4] > 0f) ab += k else a += k
                     }
-                    if (ribbons && psp) {
-                        val a = whiteAt(x, v)
-                        r = mix(r, 1f, a); gr = mix(gr, 1f, a); bl = mix(bl, 1f, a)
-                    } else if (ribbons) {
-                        val add = ribbonLight(x, y, v)
-                        r += add; gr += add; bl += add
-                    }
+                    or += lineR * a + blue[0] * ab; og += lineG * a + blue[1] * ab; ob += lineB * a + blue[2] * ab
                 }
-                px[row + x] = pack(r * outScale, gr * outScale, bl * outScale, BAYER[(y and 3) * 4 + (x and 3)])
+                var r = pr; var gr = pg; var bl = pb
+                if (br > 0f) {
+                    // After it: the dimmed backdrop with the waves.
+                    backdrop(y, x, v, 0f, o)
+                    var sr = o[0] * sh; var sg = o[1] * sh; var sb = o[2] * sh
+                    if (lit && ribbons && orig) {
+                        val so = FloatArray(3)
+                        if (sheets(x, v, so)) {
+                            sr = (sr + so[0] * glowShade).coerceIn(0f, 1f); sg = (sg + so[1] * glowShade).coerceIn(0f, 1f); sb = (sb + so[2] * glowShade).coerceIn(0f, 1f)
+                        }
+                    } else if (lit && ribbons && psp) {
+                        val a = whiteAt(x, v)
+                        sr = mix(sr, wR, a); sg = mix(sg, wG, a); sb = mix(sb, wB, a)
+                    } else if (lit && ribbons) {
+                        val add = ribbonLight(x, y, v) * swing * glowShade
+                        sr += add; sg += add; sb += add
+                    }
+                    r = mix(pr, sr, br); gr = mix(pg, sg, br); bl = mix(pb, sb, br)
+                }
+                px[row + x] = pack((r + or) * outScale, (gr + og) * outScale, (bl + ob) * outScale, BAYER[(y and 3) * 4 + (x and 3)])
             }
         }
     }
@@ -446,7 +553,7 @@ class Waves {
     }
 
     private fun settle(bt: Float): Float {
-        val x = ((bt - 2.45f) / 1.25f).coerceIn(0f, 1f)
+        val x = ((bt - 2.45f) / 1.0f).coerceIn(0f, 1f)
         return 1f - (1f - x) * (1f - x)
     }
 
@@ -454,24 +561,28 @@ class Waves {
     private fun ribbon(x: Float, fi: Float, s: Float, time: Float): Float {
         val u = 1f - s
         val amp = (0.035f + fi * 0.008f) * (1f + 2.4f * u)
-        val t = time + fi * 7f - 7f * u * u
+        val t = time + fi * 7f
         val phase = fi * 2.1f + 1.8f * u
         val freq = 1.05f + fi * 0.21f
-        val base = 0.60f + fi * 0.035f
+        val base = mix(0.445f, 0.60f, s) + fi * 0.035f // out of the boot lines, sinking to rest (the shader's)
         return base + amp * sin(x * freq + t * 0.28f + phase) +
             amp * 0.55f * sin(x * freq * 1.9f - t * 0.19f + phase * 1.7f) +
             amp * 0.35f * sin(x * freq * 0.5f + t * 0.11f + phase * 0.3f)
     }
 
-    /** Brightness along a metal hairline, as in the shader: edge to edge, a long streak calming by 2 s. */
-    private fun metal(u: Float, t: Float, dir: Float, speed: Float, offset: Float, grain: Float): Float {
-        val p = offset + dir * t * speed
-        val pos = p - kotlin.math.floor(p)
-        val a = (u - pos) / (0.11f + 0.04f * grain)
-        val b = (u - pos + dir) / (0.11f + 0.04f * grain)
-        val spot = (exp(-a * a) + exp(-b * b)) * (1f - smooth(1.2f, 2.0f, t))
-        val sheen = 0.55f + 0.15f * sin(u * (7f + 4f * grain) + dir * t * (1.7f + 1.3f * grain) + grain * 2f)
-        return 0.75f * (sheen + 0.8f * spot)
+    /** A streak of light shooting in along a hairline from the left edge, as in the shader. */
+    private fun streak(u: Float, t: Float, s: Float): Float {
+        val a = t - s
+        if (a <= 0f || a > 1.2f) return 0f
+        val x = u - 0.5f * a
+        val lit = if (x < 0f) 0.55f + 0.45f * exp(x / 0.1f) else exp(-x * x / 0.0012f)
+        return lit * smooth(0f, 0.15f, a) * (1f - smooth(0.55f, 1.2f, a))
+    }
+
+    /** Brightness along a metal hairline, as in the shader: an even shine and up to two streaks. */
+    private fun metal(u: Float, t: Float, s1: Float, s2: Float, grain: Float): Float {
+        val sheen = 0.55f + 0.15f * sin(u * (7f + 4f * grain) + t * (0.3f + 0.3f * grain) + grain * 2f)
+        return 0.75f * (sheen + 0.9f * (streak(u, t, s1) + streak(u, t, s2)))
     }
 
     private fun mix(a: Float, b: Float, t: Float) = a + (b - a) * t
@@ -494,7 +605,7 @@ class Waves {
     companion object {
         private const val BOOT_SECONDS = 4f
         /** Colours: the modern gradient's three, then the six the PSP backdrop is made from. */
-        private const val N = 27
+        private const val N = 54
 
         /** The middle of the hairline bundle, as a part of the screen's height. */
         private const val LINE_Y = 0.4975f
@@ -504,15 +615,16 @@ class Waves {
          * the first three are above it), weight in pixels, strength, fading to the right (1), blue (1),
          * then their light's speed, phase and grain. 0 and 5 are the main ones.
          */
+        // Each hairline: height, weight, strength, fades right, blue, its streaks' start times, grain.
         private val LINES = arrayOf(
-            floatArrayOf(0.0225f, 0.9f, 0.80f, 0f, 0f, 0.38f, 0.05f, 0.0f),
-            floatArrayOf(0.0253f, 0.8f, 0.30f, 1f, 0f, 0.45f, 0.71f, 0.4f),
-            floatArrayOf(0.0086f, 0.9f, 0.60f, 0f, 0f, 0.33f, 0.37f, 0.7f),
-            floatArrayOf(0.0005f, 0.8f, 0.45f, 1f, 1f, 0.52f, 0.18f, 0.2f),
-            floatArrayOf(0.0044f, 0.8f, 0.40f, 1f, 1f, 0.47f, 0.55f, 0.9f),
-            floatArrayOf(0.0229f, 1.3f, 1.00f, 0f, 0f, 0.29f, 0.62f, 1.0f),
-            floatArrayOf(0.0275f, 1.1f, 0.80f, 0f, 0f, 0.26f, 0.90f, 0.6f),
-            floatArrayOf(0.0294f, 0.8f, 0.40f, 1f, 0f, 0.36f, 0.27f, 0.3f),
+            floatArrayOf(0.0225f, 0.9f, 0.80f, 0f, 0f, 0.25f, 1.9f, 0.0f),
+            floatArrayOf(0.0253f, 0.8f, 0.30f, 1f, 0f, 0.55f, -9.0f, 0.4f),
+            floatArrayOf(0.0086f, 0.9f, 0.60f, 0f, 0f, 0.75f, -9.0f, 0.7f),
+            floatArrayOf(0.0005f, 0.8f, 0.45f, 1f, 1f, 0.05f, 1.0f, 0.2f),
+            floatArrayOf(0.0044f, 0.8f, 0.40f, 1f, 1f, 0.08f, 1.1f, 0.9f),
+            floatArrayOf(0.0229f, 1.3f, 1.00f, 0f, 0f, 0.00f, 0.9f, 1.0f),
+            floatArrayOf(0.0275f, 1.1f, 0.80f, 0f, 0f, 1.10f, -9.0f, 0.6f),
+            floatArrayOf(0.0294f, 0.8f, 0.40f, 1f, 0f, 0.02f, 1.1f, 0.3f),
         )
 
         /** Original's upper edge, as in the shader: height, swell, width, speed, phase; ripple, width, speed, phase. */

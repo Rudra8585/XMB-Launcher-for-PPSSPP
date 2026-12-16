@@ -297,13 +297,14 @@ public class Canvas {
 
     public void drawBitmap(Bitmap b, Rect src, RectF dst, Paint p) {
         BufferedImage img = b.img;
+        boolean kept = true; // a picture that lasts beyond this call, so its halves can be kept
         if (src != null) {
             int l = Math.max(0, src.left), t = Math.max(0, src.top);
             int r = Math.min(img.getWidth(), src.right), bt = Math.min(img.getHeight(), src.bottom);
             if (r <= l || bt <= t) return;
-            if (l != 0 || t != 0 || r != img.getWidth() || bt != img.getHeight()) img = img.getSubimage(l, t, r - l, bt - t);
+            if (l != 0 || t != 0 || r != img.getWidth() || bt != img.getHeight()) { img = img.getSubimage(l, t, r - l, bt - t); kept = false; }
         }
-        if (b.alphaMask) img = tint(img, p == null ? 0 : p.color & 0xFFFFFF);
+        if (b.alphaMask) { img = tint(img, p == null ? 0 : p.color & 0xFFFFFF); kept = false; }
         if (p != null && p.colorFilter != null && !b.alphaMask) img = filtered(img, p.colorFilter);
         float alpha = (p == null ? 1f : p.getAlpha() / 255f) * layer;
         AffineTransform at = new AffineTransform();
@@ -331,8 +332,49 @@ public class Canvas {
             return;
         }
         if (alpha <= 0f && mode(p) == null) return;
+        // Shrunk to well under half, one bilinear step skips pixels and looks rough: use a copy halved
+        // (smoothly) as often as needed first, as a mipmap would.
+        float k = scaleNow() * Math.max(dst.width() / img.getWidth(), dst.height() / img.getHeight());
+        while (kept && k > 0f && k < 0.5f && img.getWidth() >= 4 && img.getHeight() >= 4) {
+            img = half(img);
+            k *= 2f;
+        }
+        at = new AffineTransform();
+        at.translate(dst.left, dst.top);
+        at.scale(dst.width() / img.getWidth(), dst.height() / img.getHeight());
         g.setComposite(composite(p, alpha));
         g.drawImage(img, at, null);
+    }
+
+    private static final java.util.Map<BufferedImage, BufferedImage> HALVES =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** Makes [img]'s halved copies ahead of time (on any thread), down to about [min] pixels across. */
+    public static void warmHalves(BufferedImage img, int min) {
+        while (img.getWidth() / 2 >= min && img.getHeight() / 2 >= min) img = half(img);
+    }
+
+    /** [src] at half its size, each pixel the average of four (kept while the picture is in use). */
+    private static BufferedImage half(BufferedImage src) {
+        BufferedImage out = HALVES.get(src);
+        if (out != null) return out;
+        int w = src.getWidth(), h = src.getHeight(), hw = w / 2, hh = h / 2;
+        int[] in = src.getRGB(0, 0, w, h, null, 0, w);
+        int[] px = new int[hw * hh];
+        for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
+            int a = 0, r = 0, gr = 0, bl = 0;
+            for (int j = 0; j < 4; j++) {
+                int c = in[(y * 2 + (j >> 1)) * w + x * 2 + (j & 1)];
+                int ca = c >>> 24;
+                a += ca; r += ((c >> 16) & 255) * ca; gr += ((c >> 8) & 255) * ca; bl += (c & 255) * ca;
+            }
+            // Colours weighted by alpha, so the edges don't darken.
+            px[y * hw + x] = a == 0 ? 0 : ((a / 4) << 24) | ((r / a) << 16) | ((gr / a) << 8) | (bl / a);
+        }
+        out = new BufferedImage(hw, hh, BufferedImage.TYPE_INT_ARGB);
+        out.setRGB(0, 0, hw, hh, px, 0, hw);
+        HALVES.put(src, out);
+        return out;
     }
 
     private static BufferedImage tint(BufferedImage src, int rgb) {

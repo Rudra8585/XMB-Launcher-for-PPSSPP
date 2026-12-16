@@ -265,6 +265,11 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
         playBoot()
     }
 
+    private fun warmIcons() {
+        val icons = xmb.iconsToWarm()
+        Thread({ icons.forEach(xmb::warm) }, "warm icons").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+    }
+
     /** The power-on sequence. As on the PSP: the waves come first, then the clock, then the menu. */
     private fun playBoot() {
         handler.removeCallbacksAndMessages(bootToken)
@@ -273,6 +278,10 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
         // A moment of plain black first, so the sequence starts from black once the screen is really up
         // (at power-on, after the boot screen has gone) rather than part-way through.
         waves.startBoot(BOOT_HOLD_MS / 1000f)
+        // The menu's icons get their finish and glow while the lines play, not on the menu's first frame:
+        // now, and again once the game list has loaded.
+        warmIcons()
+        handler.postAtTime({ warmIcons() }, bootToken, SystemClock.uptimeMillis() + 1500)
         handler.postAtTime({
             showIntro(IntroView.Mode.BOOT, onCue = {
                 sfx.play(Sfx.Id.BOOT, force = true)
@@ -614,7 +623,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
 
     // ------------------------------------------------------------ menu
 
-    private fun icon(name: String): Bitmap = pack.icon(name)
+    private fun icon(name: String): Bitmap = pack.icon(name).also { if (name.startsWith("memstick")) XmbView.Natural.icons += it }
 
     private val onOff = listOf("on" to "On", "off" to "Off")
 
@@ -1877,6 +1886,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
     private fun showIntro(mode: IntroView.Mode, word: String? = null, onCue: () -> Unit, onDone: () -> Unit) {
         removeIntro()
         val v = IntroView(this, mode, bootMessage(), pack.text("gameboot"), word, onCue, onDone)
+        if (::font.isInitialized) v.font = font
         intro = v
         goFullscreen()
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -2910,7 +2920,7 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
 
         // Measured from a real PSP: after the boot veil lifts, the clock appears, then the menu.
         private const val CLOCK_AFTER_BOOT_MS = 0L
-        private const val MENU_AFTER_BOOT_MS = 650L
+        private val MENU_AFTER_BOOT_MS = (650L * WaveShader.BOOT_PACE).toLong()
         /** Black held before the power-on sequence begins. */
         private const val BOOT_HOLD_MS = 600L
         private const val BUBBLES_AFTER_START_MS = 6000L

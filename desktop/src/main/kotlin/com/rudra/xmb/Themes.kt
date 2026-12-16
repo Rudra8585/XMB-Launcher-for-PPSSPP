@@ -8,9 +8,11 @@ object Themes {
      * A theme colour. [c0]..[c2] are the Waves Modern gradient, dark to light. [k] is the PSP's own
      * backdrop for it (Classic and Original): first its corners (top left, top right, bottom left and
      * bottom middle, for its swatch), then the six colours the backdrop is made from: left and right
-     * at the top, the middle and the bottom of the screen (see WaveShader's pspBack).
+     * at the top, the middle and the bottom of the screen (see WaveShader's pspBack). [o] is its Original
+     * background: its backdrop at the left and right, at the top, the middle and the bottom; then how much
+     * the waves' sheets add to it, and how much more just under their edge (128 a channel is none).
      */
-    class Palette(val name: String, val c0: Int, val c1: Int, val c2: Int, val k: IntArray)
+    class Palette(val name: String, val c0: Int, val c1: Int, val c2: Int, val k: IntArray, val o: IntArray = originalOf(k))
 
     private fun shade(base: Int, f: Float): Int {
         fun ch(s: Int) = (((base shr s) and 0xFF) * f).toInt().coerceIn(0, 255)
@@ -30,8 +32,52 @@ object Themes {
     /** A PSP colour from its measured backdrop; the modern gradient is made from its main colour. */
     private fun psp(name: String, vararg k: Int): Palette {
         val base = mid(k[0], k[1])
-        return Palette(name, shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f), k)
+        return Palette(name, shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f), k, ORIGINAL[name] ?: originalOf(k))
     }
+
+    /** An Original background for a colour the PSP doesn't have: its backdrop, with sheets a little lighter. */
+    fun originalOf(k: IntArray) = intArrayOf(k[4], k[5], k[6], k[7], k[8], k[9], 0x9E9E9E, 0x737373, 0x808080)
+
+    /**
+     * The PSP's Original background for each colour (system software 6.61 in PPSSPP), fitted to its screen
+     * colour by colour (see [Palette.o]).
+     */
+    private val ORIGINAL = mapOf(
+        "Pink" to intArrayOf(0xF86279, 0xF499B6, 0xFD698F, 0xFFA6C3, 0xFFA7BD, 0xFFC5D7, 0x80AB94, 0x817078, 0x808080),
+        "Hot Pink" to intArrayOf(0xFD2F58, 0xFA4B9C, 0xFE1D6F, 0xFF60AD, 0xFF69A1, 0xFFA1D1, 0x7FBE97, 0x806071, 0x808080),
+        "Crimson" to intArrayOf(0xB8061C, 0xFE0A74, 0xDB0029, 0xFF0075, 0xFF2F5F, 0xF961C0, 0x84D0BB, 0x86656B, 0x808080),
+        "Magenta" to intArrayOf(0xDC3AB0, 0xAA2989, 0xE437B1, 0xBF2091, 0xD260D0, 0xDC4FB6, 0xA9AFA3, 0x7A686E, 0x808080),
+        "Plum" to intArrayOf(0xB4008B, 0x68114D, 0xC6058B, 0x81006D, 0xD643C2, 0xBC1C7E, 0xB3B8AC, 0x757176, 0x808080),
+        "Wine" to intArrayOf(0x79004A, 0x471727, 0xC02087, 0x4C001A, 0xF962D6, 0xC63777, 0xA49C9C, 0x808284, 0x808080),
+        "Lavender" to intArrayOf(0xA09AD1, 0xC4B4D9, 0x9994CA, 0xABA0DB, 0xAFA0D4, 0xB6AFD6, 0xAAA6AA, 0x6F7175, 0x808080),
+        "Periwinkle" to intArrayOf(0x6E6BBC, 0x8C78C6, 0x6065AC, 0x766DCD, 0x7772C1, 0x908DD1, 0xB8B0B4, 0x6F7170, 0x808080),
+        "Indigo" to intArrayOf(0x56469E, 0x7E6ABF, 0x41418F, 0x6057BE, 0x6363A3, 0x7D76D2, 0xC3B6BD, 0x676C68, 0x808080),
+        "Mint" to intArrayOf(0x00DA28, 0x0AEC99, 0x00D440, 0x00F3B2, 0x07EA6F, 0x0EE6D9, 0x9997A9, 0x777C6F, 0x808080),
+        "Emerald" to intArrayOf(0x02BB37, 0x0ADBA4, 0x00AE26, 0x02E4AF, 0x0DCE42, 0x1EDACF, 0xA8A9B5, 0x72766D, 0x808080),
+        "Forest" to intArrayOf(0x02812F, 0x07BD61, 0x00711A, 0x03D46F, 0x14A946, 0x2FE6A5, 0xAAADB5, 0x6A6F63, 0x808080),
+        "Slate" to intArrayOf(0x4D476D, 0x5C5679, 0x2F2D4E, 0x524E79, 0x626084, 0x8D8BBD, 0xA2A3A3, 0x757473, 0x808080),
+        "Dusk" to intArrayOf(0x342B46, 0x484057, 0x27243C, 0x312947, 0x50506C, 0x666286, 0xA5A6A6, 0x727271, 0x808080),
+        "Midnight" to intArrayOf(0x170C27, 0x1C1625, 0x16102B, 0x000009, 0x474464, 0x2F2E42, 0xA7A7A8, 0x7D7D7E, 0x808080),
+        "Charcoal" to intArrayOf(0x262634, 0x525260, 0x1C1C2A, 0x0F0F1D, 0x42424F, 0x32323F, 0x9F9F9F, 0x828282, 0x808080),
+        "Lilac" to intArrayOf(0xEDBBD8, 0xF0C0D7, 0xBCB3D7, 0xDEB9D9, 0xDBC9E9, 0xCBBDE6, 0x949B97, 0x7E7878, 0x808080),
+        "Steel" to intArrayOf(0x8C95A4, 0xCCD4E3, 0x656971, 0xAAAFB7, 0xC6D2D7, 0xC2C7CB, 0x8F8D8D, 0x808181, 0x808080),
+        "Violet" to intArrayOf(0x851CFA, 0xFFC1FF, 0x2300AE, 0xD258FF, 0x00004F, 0x1F00DB, 0xA79499, 0xB6A692, 0x808080),
+        "Rose" to intArrayOf(0xF83A8D, 0xFCCEC0, 0xB10052, 0xFF75A8, 0x5B0021, 0xD00078, 0xA78F95, 0xA596AF, 0x808080),
+        "Gold" to intArrayOf(0xDDB000, 0xF0E692, 0xCF9802, 0xFADB38, 0x9F5F00, 0xE0BC30, 0x95957E, 0x9CB788, 0x808080),
+        "Khaki" to intArrayOf(0x9D8350, 0xF4E7C3, 0x6B4D20, 0xF1DEAD, 0x452A0A, 0xDDCA9F, 0x86857D, 0xA6AA9B, 0x808080),
+        "January" to intArrayOf(0xD3D3D3, 0xBABABB, 0xAAAAAA, 0xDCDCDB, 0xD3D3D2, 0xD4D4D3, 0x929292, 0x868686, 0x808080),
+        "February" to intArrayOf(0xF2DC3F, 0xEBD649, 0xE4B519, 0xF0D341, 0xEEE437, 0xEBE24A, 0x93A184, 0x7F767E, 0x808080),
+        "March" to intArrayOf(0x9BF41A, 0xCDD721, 0x79C30E, 0x99EB0A, 0xCBEE0B, 0x98DD06, 0xA79882, 0x727280, 0x808080),
+        "April" to intArrayOf(0xF390A7, 0xE6B9BE, 0xF3799A, 0xEFB3BF, 0xF18494, 0xF2A79C, 0x8DB68F, 0x81707C, 0x808080),
+        "May" to intArrayOf(0x099D08, 0x10D711, 0x09A20A, 0x09D907, 0x29CA0F, 0x2CCC11, 0xC8B494, 0x596374, 0x808080),
+        "June" to intArrayOf(0xC36AD3, 0xDD8FF7, 0x9060C9, 0xCB87FF, 0xBA7DED, 0xCD8FF8, 0xBAA88B, 0x6C6A86, 0x808080),
+        "July" to intArrayOf(0x00B395, 0x0FDDCF, 0x00B9AD, 0x00E8DD, 0x2DE1D8, 0x42D7F7, 0xA5A58D, 0x7D7379, 0x808080),
+        "August" to intArrayOf(0x000032, 0x165FBF, 0x235BC4, 0x008AC0, 0x6EE3EC, 0x37E4E9, 0x949D9F, 0x7D808D, 0x808080),
+        "September" to intArrayOf(0xBF47C3, 0x853390, 0xBE4CCB, 0xA435B0, 0xB06FD4, 0xB851DA, 0xCC96AD, 0x74796E, 0x808080),
+        "October" to intArrayOf(0xECBC1D, 0xEA9F15, 0xEBA913, 0xF1B216, 0xF0D402, 0xEFE51B, 0x90A081, 0x7E7280, 0x808080),
+        "November" to intArrayOf(0x744513, 0x754819, 0x825920, 0x80571E, 0xAE8534, 0xB88C37, 0xAB9A82, 0x727A83, 0x808080),
+        "December" to intArrayOf(0xF81B16, 0xFA221B, 0xF61A16, 0xFF0F13, 0xFB681F, 0xF82A19, 0x85BE88, 0x7F647D, 0x808080),
+    )
 
     /** A colour of the player's own: a backdrop made the way the PSP's are, a little paler to the right. */
     private fun ownColour(name: String, base: Int) = Palette(name, shade(base, 0.42f), shade(base, 0.85f), tint(base, 0.45f),
@@ -107,7 +153,8 @@ object Themes {
             hsv[2] = (hsv[2] * 0.97f).coerceAtMost(1f)
             return android.graphics.Color.HSVToColor(hsv) and 0xFFFFFF
         }
-        return Palette(p.name, boost(p.c0), boost(p.c1), boost(p.c2), IntArray(p.k.size) { boost(p.k[it]) })
+        return Palette(p.name, boost(p.c0), boost(p.c1), boost(p.c2), IntArray(p.k.size) { boost(p.k[it]) },
+            IntArray(p.o.size) { if (it >= 6) p.o[it] else boost(p.o[it]) })
     }
 
     fun current(key: String): Palette {

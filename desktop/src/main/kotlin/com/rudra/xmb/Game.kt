@@ -29,10 +29,12 @@ class Game(
     val music: File? = null,
     /** The game as scanned, before its Game Media was put in place. */
     val origin: Game? = null,
+    /** A PSP game's animated icon (ICON1.PMF), played on its icon while the cursor rests on it. */
+    val icon1: File? = null,
 ) {
     /** This game with the player's (or downloaded) icon, backdrop and music. */
     fun withMedia(icon: File?, backdrop: File?, music: File?) =
-        Game(id, console, ownTitle, file, icon, pic0, backdrop, save, steamId, discId, size, snd0, music, origin ?: this)
+        Game(id, console, ownTitle, file, icon, pic0, backdrop, save, steamId, discId, size, snd0, music, origin ?: this, icon1)
 
     val originalTitle get() = ownTitle
     /** The name shown: the player's own, if they renamed it. */

@@ -179,6 +179,75 @@ object GameMedia {
         return got
     }
 
+    // ---------------------------------------------------------------- Browse Online
+
+    /** One picture to choose from, with [thumb] its small preview. */
+    class Choice(val url: String, val thumb: String, val label: String)
+
+    /**
+     * Game Media › Icon (or Backdrop) › Browse Online, as on the phone: every source's pictures of [kind]
+     * for [g] in one list; null when none of the sources could be reached. Blocks: call it off the
+     * Swing thread.
+     */
+    fun onlineChoices(g: Game, kind: String): List<Choice>? {
+        val base = g.origin ?: g
+        val d = dir(base)
+        val meta = Meta(d)
+        val title = meta.search ?: base.title
+        val out = ArrayList<Choice>()
+        var asked = 0
+        var answered = 0
+        val key = Config.sgdbKey
+        if (key != null) {
+            asked++
+            try {
+                val id = meta.sgdbGame ?: Sgdb.findGame(key, title)?.also { meta.sgdbGame = it; meta.save() }
+                id?.let { Sgdb.images(key, it, if (kind == ICON) Sgdb.Kind.ICON else Sgdb.Kind.BACKDROP) }.orEmpty().take(20)
+                    .forEachIndexed { i, img ->
+                        out += Choice(img.url, img.thumb, "SteamGridDB ${i + 1}" + (if (img.width > 0) "   ${img.width} × ${img.height}" else ""))
+                    }
+                answered++
+            } catch (e: Exception) {}
+        }
+        // libretro's thumbnails: no account, and only a few per game; ones that aren't there are dropped
+        // once their previews are fetched.
+        val set = base.console.libretro
+        if (Config.libretroArt && set != null) {
+            asked++
+            answered++
+            val name = enc((meta.search ?: libretroName(base)).replace(Regex("""[&*/:`<>?\\|"]"""), "_")) + ".png"
+            val folders = if (kind == ICON) listOf("Named_Titles" to "title screen", "Named_Boxarts" to "box", "Named_Snaps" to "screenshot")
+                else listOf("Named_Snaps" to "screenshot", "Named_Titles" to "title screen")
+            for ((folder, what) in folders) {
+                val url = "https://raw.githubusercontent.com/libretro-thumbnails/$set/master/$folder/$name"
+                out += Choice(url, url, "Libretro $what")
+            }
+        }
+        return if (asked > 0 && answered == 0) null else out
+    }
+
+    /** Small pictures for [urls], several fetched at once; null where there is none. Blocks. */
+    fun thumbnails(urls: List<String>): List<java.awt.image.BufferedImage?> {
+        val pool = Executors.newFixedThreadPool(6)
+        return try {
+            pool.invokeAll(urls.map { u ->
+                java.util.concurrent.Callable {
+                    try { fetch(u)?.let { ImageIO.read(ByteArrayInputStream(it)) } } catch (e: Exception) { null }
+                }
+            }).map { try { it.get() } catch (e: Exception) { null } }
+        } finally {
+            pool.shutdown()
+        }
+    }
+
+    /** Uses [choice] as [g]'s [kind], kept as the player's own pick. False if it couldn't be fetched. Blocks. */
+    fun chooseOnline(g: Game, kind: String, choice: Choice): Boolean {
+        val d = dir(g.origin ?: g)
+        val ok = try { save(d, kind, choice.url) } catch (e: Exception) { false }
+        if (ok) Meta(d).apply { setSource(kind, MANUAL) }.save()
+        return ok
+    }
+
     /** The name libretro's thumbnails are filed under: the file's own name, as No-Intro and Redump write them. */
     private fun libretroName(g: Game): String {
         var n = g.file.name

@@ -50,6 +50,9 @@ import kotlin.math.abs
 
 fun main(args: Array<String>) {
     System.setProperty("sun.java2d.d3d", "true")
+    // Pictures are read in memory: by default Java copies each one to a temporary file on disk first,
+    // which held up the power-on scene for a sixth of a second as the game menu's pictures loaded.
+    javax.imageio.ImageIO.setUseCache(false)
     if ("--bench" in args) { Bench.run(); System.exit(0) }
     // --play-silent FILE: runs the music player for 3 s at volume 0 (checks it streams; nothing is heard).
     if (args.firstOrNull() == "--play-silent") {
@@ -128,6 +131,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         // The bubble tabs' icons take a few seconds to draw: ready them in the background, before R1.
         later(BUBBLES_AFTER_START_MS) { loadBubbles() }
         System.getenv("XMB_SCRIPT")?.let { runScript(it) }
+        waves.onFrame = { panel.repaint() }
         // About 60 frames a second; the controller is read on the same beat.
         // Read the controller about 60 times a second; redraw only when something moved, as on the phone.
         Timer(15) {
@@ -138,7 +142,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
             val tabsMoving = tabAnimStart != 0L
             val viewWants = clipEditor?.let { now >= it.nextFrameAt } == true || (tabPos < 0.999f && now >= xmb.nextFrameAt) ||
                 (abs(1f - tabPos) < 0.999f && now >= favView.nextFrameAt) || (abs(2f - tabPos) < 0.999f && now >= allView.nextFrameAt)
-            if (intro != null || tabsMoving || waves.frames != paintedWaves || viewWants || (background != null && Config.customBackground)) panel.repaint()
+            if ((intro != null && !waves.booting) || tabsMoving || waves.frames != paintedWaves || viewWants || (background != null && Config.customBackground)) panel.repaint()
         }.start()
     }
 
@@ -181,6 +185,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
             v.frameDrawn() // before drawing: what the view asks for while drawing is its next frame
             v.draw(c)
         }
+        drawMovie(g)
         clipEditor?.let { it.setSize(dw, dh); it.frameDrawn(); it.draw(Canvas(g)) }
         intro?.let { it.setSize(dw, dh); it.draw(Canvas(g)) }
         g.transform = t
@@ -339,7 +344,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         if (to == tab) return
         val from = tab
         tab = to
-        if (from == 0) { hoverTimer?.stop(); musicTimer?.stop(); stopGameMusic(); xmb.showPics(null, null) }
+        if (from == 0) { hoverTimer?.stop(); musicTimer?.stop(); stopGameMusic(); stopMovie(); xmb.showPics(null, null) }
         sfx.play(Sfx.Id.SLIDE)
         if (to > 0) loadBubbles()
         tabFrom = tabPos
@@ -415,6 +420,10 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         bootLocked = true
         xmb.setChrome(0f, 0f, instant = true)
         waves.startBoot(BOOT_HOLD_MS / 1000f)
+        // The menu's icons get their finish and glow while the lines play, not on the menu's first frame:
+        // now, and again once the game list has loaded.
+        warmIcons()
+        later(1500) { warmIcons() }
         later(BOOT_HOLD_MS) {
             showIntro(IntroView.Mode.BOOT, onCue = { sfx.play(Sfx.Id.BOOT, force = true) }) {
                 removeIntro()
@@ -428,14 +437,34 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         }
     }
 
+    /**
+     * Builds the menu's icons ahead of time in the background, with the smaller copies they are drawn
+     * from, so the menu's first frame doesn't wait for them.
+     */
+    private fun warmIcons() {
+        val icons = xmb.iconsToWarm()
+        Thread({
+            for (b in icons) {
+                xmb.warm(b)
+                for (p in listOf(b) + xmb.warmed(b)) Canvas.warmHalves(p.img, 24)
+            }
+        }, "warm icons").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+    }
+
     private fun showIntro(mode: IntroView.Mode, word: String? = null, onCue: () -> Unit, onDone: () -> Unit) {
         removeIntro()
         intro = IntroView(ctx, mode, bootMessage(), null, word, onCue) { SwingUtilities.invokeLater(onDone) }
+            .also {
+                it.font = com.rudra.xmb.Fonts.typeface(Config.font, Look.typeface, Config.ownFontFile)
+                if (mode == IntroView.Mode.BOOT && waves.booting) it.clock = { waves.bootSeconds }
+            }
     }
 
     private fun removeIntro() { intro = null }
 
-    private fun bootMessage(): String? = (Config.bootMessage ?: IconPack.text("boot"))?.ifEmpty { null }
+    private fun bootMessage(): String? =
+        (System.getenv("XMB_BOOTTEXT")?.takeIf { System.getenv("XMB_SCRIPT") != null } // test runs only
+            ?: Config.bootMessage ?: IconPack.text("boot"))?.ifEmpty { null }
 
     /**
      * For testing without touching other windows: XMB_SCRIPT="wait:9000,R1,wait:800,shot:fav,..." presses the
@@ -473,7 +502,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     // ---------------------------------------------------------------- the menu
 
-    private fun icon(name: String): Bitmap = Icons.icon(name)
+    private fun icon(name: String): Bitmap = Icons.icon(name).also { if (name.startsWith("memstick")) com.rudra.xmb.XmbView.Natural.icons += it }
 
     private lateinit var gameCat: XCategory
 
@@ -585,6 +614,10 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         XItem(
             title = "Sound Settings", icon = icon("sound"), sub = level(
                 toggle("Menu Sound Effects", icon("sound"), { Config.sfx }, { Config.sfx = it }),
+                toggle("Animated Game Icons", icon("remote_play"), { Config.iconVideo }, {
+                    Config.iconVideo = it
+                    if (!it) stopMovie()
+                }, info = "Plays a PSP game's animated icon (ICON1) while the cursor rests on it."),
                 toggle("Game Music Preview", icon("folder_music"), { Config.gameMusic }, {
                     Config.gameMusic = it
                     if (!it) stopGameMusic()
@@ -1165,6 +1198,48 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         }
     }
 
+    // The game's animated icon (ICON1.PMF): its pictures, decoded once, drawn over the icon in [paintFrame].
+    private var movie: List<java.awt.image.BufferedImage>? = null
+    private var movieStart = 0L
+    private var movieGame: Game? = null
+    @Volatile private var iconRect: RectF? = null
+    private var movieTimer: Timer? = null
+
+    private fun startMovie(game: Game) {
+        val f = game.icon1 ?: return
+        if (!Config.iconVideo || launching || tab != 0 || hoverGame !== game) return
+        loader.execute {
+            val frames = try { Icon1.decode(f.readBytes()) } catch (e: Exception) { null } ?: return@execute
+            SwingUtilities.invokeLater {
+                if (hoverGame !== game || launching || tab != 0) return@invokeLater
+                movie = frames; movieGame = game; movieStart = System.nanoTime()
+                movieTimer?.stop()
+                movieTimer = Timer(15) { panel.repaint() }.apply { start() }
+            }
+        }
+    }
+
+    private fun stopMovie() {
+        movieTimer?.stop(); movieTimer = null
+        movie = null; movieGame = null
+        panel.repaint()
+    }
+
+    /** The movie's current picture over the game's icon, fading in over its first fifth of a second. */
+    private fun drawMovie(g: Graphics2D) {
+        val frames = movie ?: return
+        val r = iconRect ?: return
+        if (tabPos != 0f) return
+        val t = System.nanoTime() - movieStart
+        val img = frames[((t / Icon1.FRAME_NS) % frames.size).toInt()]
+        val a = (t / 200_000_000f).coerceIn(0f, 1f)
+        val old = g.composite
+        if (a < 1f) g.composite = java.awt.AlphaComposite.getInstance(java.awt.AlphaComposite.SRC_OVER, a)
+        g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        g.drawImage(img, Math.round(r.left), Math.round(r.top), Math.round(r.width()), Math.round(r.height()), null)
+        g.composite = old
+    }
+
     private fun stopGameMusic() {
         if (gameMusic.playing) gameMusic.stop()
         bgm.duck = 1f
@@ -1182,10 +1257,12 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         hoverGame = game
         hoverTimer?.stop()
         musicTimer?.stop()
+        movieTimer?.stop()
         stopGameMusic()
+        stopMovie()
         xmb.showPics(null, null)
         if (game == null) return
-        musicTimer = later(900) { startGameMusic(game) }
+        musicTimer = later(900) { startGameMusic(game); startMovie(game) }
         hoverTimer = later(400) {
             loader.execute {
                 val p1 = game.pic1?.let { BitmapFactory.decodeFile(it.path) }
@@ -1204,7 +1281,11 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         return out
     }
 
-    override fun onIconRect(rect: RectF?) {}
+    override fun onIconRect(rect: RectF?) {
+        iconRect = rect
+        // The menu moved on (a popup, the options, another level): the movie stops, as on the PSP.
+        if (rect == null && movie != null) stopMovie()
+    }
 
     override fun onSelectButton() = openWindowsSettings()
 
@@ -1295,7 +1376,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         launching = true
         hoverTimer?.stop()
         musicTimer?.stop()
-        stopGameMusic()
+        stopGameMusic(); stopMovie()
         bgm.stop()
         val go = {
             val started = try {
@@ -1654,7 +1735,13 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         }
         fun kindItem(kind: String, title: String, iconName: String, about: String): XItem {
             val music = kind == GameMedia.MUSIC
-            val choices = listOf(
+            // Music has no online source: it comes from the Game Music Folder or a file you choose.
+            val choices = listOfNotNull(
+                if (music) null else XItem(
+                    title = "Browse Online", icon = icon("network_update"),
+                    subtitle = { "Choices from every source you're signed in to" },
+                    action = { browseOnline(current(), kind) },
+                ),
                 XItem(
                     title = "Choose a File", icon = icon("memstick"),
                     subtitle = { if (music) "A song or sound file on this PC" else "A picture on this PC" },
@@ -1703,6 +1790,51 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         xmb.openLevel(XItem(title = "Game Media"), XLevel(items = { items }, emptyText = { "" }))
     }
 
+    /** Game Media › Icon (or Backdrop) › Browse Online: every source's pictures, shown like games to pick from. */
+    private fun browseOnline(game: Game, kind: String) {
+        if (Config.sgdbKey == null && !(Config.libretroArt && game.console.libretro != null)) {
+            xmb.showDialog("Sign in to a source first:\nSettings › Screen Scraper › SteamGridDB.", listOf("OK")) { xmb.closeDialog() }
+            return
+        }
+        xmb.showDialog("Searching...", emptyList()) {}
+        loader.execute {
+            val list = GameMedia.onlineChoices(game, kind)
+            // Previews first, so choices with nothing behind them (libretro's guesses) are left out.
+            val thumbs = list?.let { l -> GameMedia.thumbnails(l.map { it.thumb }) }
+            SwingUtilities.invokeLater {
+                xmb.closeDialog()
+                val found = list?.indices?.filter { thumbs!![it] != null }.orEmpty()
+                when {
+                    list == null -> xmb.showDialog("The sources can't be reached. Check the connection and try again.", listOf("OK")) { xmb.closeDialog() }
+                    found.isEmpty() -> xmb.showDialog("Nothing was found for \"${GameMedia.searchName(game) ?: game.title}\".\nIf it is listed under another name, change the Search Name.", listOf("OK")) { xmb.closeDialog() }
+                    else -> {
+                        val fallback = Icons.consoleGameIcon(game.console)
+                        val items = found.map { i ->
+                            val c = list[i]
+                            val thumb = Bitmap(thumbs!![i]!!)
+                            XItem(
+                                title = c.label, icon = fallback, picture = thumb,
+                                onFocus = if (kind == GameMedia.BACKDROP) ({ xmb.showPics(thumb, null) }) else null,
+                                action = {
+                                    xmb.showDialog("Please wait...", emptyList()) {}
+                                    loader.execute {
+                                        val ok = GameMedia.chooseOnline(game, kind, c)
+                                        SwingUtilities.invokeLater {
+                                            xmb.closeDialog()
+                                            if (ok) { xmb.closeLevel(); mediaChanged() }
+                                            else xmb.showDialog("That picture could not be used.", listOf("OK")) { xmb.closeDialog() }
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        xmb.openLevel(XItem(title = "Browse Online"), XLevel(items = { items }, emptyText = { "" }, gameList = true))
+                    }
+                }
+            }
+        }
+    }
+
     /** Shows a game's new media: pictures are loaded again, and its music restarts. */
     private fun mediaChanged(pictures: Boolean = true) {
         library.reapply()
@@ -1741,7 +1873,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     private fun openClipEditor(game: Game, song: GameMedia.Song) {
         // The game's music and the background music hush while the song is listened to.
-        stopGameMusic()
+        stopGameMusic(); stopMovie()
         bgm.duck = 0f
         fun close() {
             clipEditor?.release()
@@ -1810,7 +1942,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         private val DEBUG = System.getenv("XMB_DEBUG") != null
         private const val CLOCK_AFTER_BOOT_MS = 0L
         private val WAVE_STYLES = listOf("original" to "Original", "classic" to "Waves Classic", "modern" to "Waves Modern")
-        private const val MENU_AFTER_BOOT_MS = 650L
+        private val MENU_AFTER_BOOT_MS = (650L * com.rudra.xmb.WaveShader.BOOT_PACE).toLong()
         private const val BOOT_HOLD_MS = 600L
         private const val BUBBLES_AFTER_START_MS = 6000L
 

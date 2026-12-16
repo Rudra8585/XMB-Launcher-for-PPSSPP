@@ -28,6 +28,7 @@ import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class XItem(
     val title: String,
@@ -1006,12 +1007,19 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     private fun drawItem(c: Canvas, item: XItem, x: Float, y: Float, rel: Float, alpha: Float, labels: Float = 1f, inSub: Boolean = false) {
         val f = (1f - abs(rel)).coerceIn(0f, 1f)
         // A list's own icons are small badges, as on the PSP; the category's list has icons about 48 × 35.
-        val size = item.icon?.let { if (inSub) lerp(25f, 28f, f) else fitSize(it, lerp(45f, 48f, f), lerp(33f, 35f, f)) } ?: 0f
+        val size = item.icon?.let {
+            when {
+                inSub -> lerp(25f, 28f, f)
+                // Small by design: fitted to a smaller box (the PSP's card is 29 by 21 of its pixels).
+                it in naturalIcons -> fitSize(it, lerp(28f, 29.5f, f), lerp(20f, 21.5f, f))
+                // Every other list icon is shrunk by the same amount the card was (to about 0.62).
+                else -> fitSize(it, lerp(28f, 29.8f, f), lerp(20.5f, 21.7f, f))
+            }
+        } ?: 0f
         item.icon?.let {
             drawIconGlow(c, it, x, y, size, alpha * labels * glowIn(f))
+            // As on the PSP the icon's face stays as it is; the glow shows round it and through its holes.
             drawIcon(c, it, x, y, size, alpha * lerp(0.8f, 1f, f), item.plainIcon)
-            // As the glow swells the icon itself turns whiter, as on the PSP.
-            if (!item.plainIcon) drawIconLit(c, it, x, y, size, alpha * labels * glowIn(f) * pulse())
         }
         // While an option list is open the PSP names only the entry it belongs to, and shows no values.
         val listOpen = if (inSub) popupAnim else 0f
@@ -1024,6 +1032,13 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         val subtitle = if (f > 0.5f) item.subtitle?.invoke() else null
         if (subtitle == null) {
             c.drawText(item.title, tx, y + 5.5f, text)
+            // As on the PSP, the chosen setting is underlined out to the edge of the screen, its value
+            // sitting on the line.
+            if (inSub && f > 0f && item.value != null) {
+                fill.color = Color.WHITE
+                fill.alpha = (ta * f * 210).toInt()
+                c.drawRect(tx, y + 9.4f, vw, y + 10.1f, fill)
+            }
         } else {
             // PSP detail block: title, a hairline out to the edge of the screen, then the detail.
             c.drawText(item.title, tx, y - 5f, text)
@@ -1085,7 +1100,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
     }
 
     /** Each icon's visible part, as a share of its picture: its soft drop shadow left out. */
-    private val contentCache = HashMap<Bitmap, RectF>()
+    private val contentCache = java.util.concurrent.ConcurrentHashMap<Bitmap, RectF>()
 
     private fun content(b: Bitmap): RectF = contentCache.getOrPut(b) {
         val w = b.width; val h = b.height
@@ -1103,6 +1118,15 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
      * The [drawIcon] size that shows [b]'s visible part as large as fits in [w] × [h]: icons of every
      * shape and padding, built in or from a pack, then cover the same space the PSP's do.
      */
+    /**
+     * Icons drawn smaller than the rest in a list: small by design, like the PSP's Memory Stick card,
+     * about 60% as wide as the other icons, whatever margins their picture has.
+     */
+    object Natural {
+        val icons: MutableSet<Bitmap> = java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(java.util.WeakHashMap()))
+    }
+    private val naturalIcons get() = Natural.icons
+
     private fun fitSize(b: Bitmap, w: Float, h: Float): Float {
         val r = content(b)
         return min(w / r.width(), h / r.height()) * max(b.width, b.height)
@@ -1119,39 +1143,59 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         bmpPaint.alpha = 255
     }
 
-    // The selected icon at the height of its pulse: its metal face lifted towards white.
-    private val litCache = HashMap<Bitmap, Bitmap>()
-    private val litFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
-        1.3f, 0f, 0f, 0f, 30f,
-        0f, 1.3f, 0f, 0f, 30f,
-        0f, 0f, 1.3f, 0f, 30f,
-        0f, 0f, 0f, 1f, 0f,
-    )))
+    /** The icons the menu shows first: call on the UI thread, then [warm] them (on any thread) before it appears. */
+    fun iconsToWarm(): List<Bitmap> =
+        (cats.map { it.icon } + cats.flatMap { c -> c.items.take(8).mapNotNull { it.icon } }).distinct()
 
-    private fun drawIconLit(c: Canvas, src: Bitmap, cx: Float, cy: Float, size: Float, alpha: Float) {
-        if (alpha <= 0.01f) return
-        val b = litCache.getOrPut(src) {
-            val m = metallic(src)
-            val out = Bitmap.createBitmap(m.width, m.height, Bitmap.Config.ARGB_8888)
-            // Only the face: the drop shadow is left out, so the lift never greys the background.
-            Canvas(out).drawBitmap(m, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = litFilter })
-            out
-        }
-        val scale = size / max(b.width, b.height)
-        val w = b.width * scale
-        val h = b.height * scale
-        bmpPaint.alpha = (alpha.coerceIn(0f, 1f) * 0.55f * 255).toInt()
-        c.drawBitmap(b, null, RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), bmpPaint)
-        bmpPaint.alpha = 255
-        glowing = true
+    /**
+     * Builds [b]'s metal finish, outline and glow ahead of time, on any thread: made on the first frame
+     * that shows them, a whole menu's worth stalls that frame (about a sixth of a second).
+     */
+    fun warm(b: Bitmap) {
+        try {
+            content(b)
+            glowMasks.getOrPut(b) { glowImage(b) }
+        } catch (e: Exception) {}
     }
 
+    /** The pictures [warm] made for [b], once it has run. */
+    fun warmed(b: Bitmap): List<Bitmap> = listOfNotNull(metalCache[b], glowMasks[b])
+
     // XMB icons have a brushed-metal finish: bright at the top, shading to a cool silver lower down.
-    private val metalCache = HashMap<Bitmap, Bitmap>()
+    private val metalCache = java.util.concurrent.ConcurrentHashMap<Bitmap, Bitmap>()
+
+    /**
+     * Some icon pictures (icon packs especially) have a drop shadow running off their edge, which shows
+     * as a straight cut: an edge that only shadow reaches is faded out over a few pixels instead.
+     */
+    private fun featherCutShadows(b: Bitmap, cv: Canvas) {
+        val w = b.width
+        val h = b.height
+        if (w < 8 || h < 8) return
+        val row = IntArray(w)
+        val col = IntArray(h)
+        fun faint(px: IntArray): Boolean { val m = px.maxOf { it ushr 24 }; return m in 1..110 }
+        val band = max(3f, min(w, h) * 0.06f)
+        val p = Paint()
+        p.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+        fun fade(x0: Float, y0: Float, x1: Float, y1: Float, l: Float, t: Float, r: Float, bt: Float) {
+            p.shader = LinearGradient(x0, y0, x1, y1, 0x00000000, 0xFF000000.toInt(), Shader.TileMode.CLAMP)
+            cv.drawRect(l, t, r, bt, p)
+        }
+        b.getPixels(col, 0, 1, w - 1, 0, 1, h)
+        if (faint(col)) fade(w.toFloat(), 0f, w - band, 0f, w - band, 0f, w.toFloat(), h.toFloat())
+        b.getPixels(col, 0, 1, 0, 0, 1, h)
+        if (faint(col)) fade(0f, 0f, band, 0f, 0f, 0f, band, h.toFloat())
+        b.getPixels(row, 0, w, 0, h - 1, w, 1)
+        if (faint(row)) fade(0f, h.toFloat(), 0f, h - band, 0f, h - band, w.toFloat(), h.toFloat())
+        b.getPixels(row, 0, w, 0, 0, w, 1)
+        if (faint(row)) fade(0f, 0f, 0f, band, 0f, 0f, w.toFloat(), band)
+    }
 
     private fun metallic(src: Bitmap): Bitmap = metalCache.getOrPut(src) {
         val out = src.copy(Bitmap.Config.ARGB_8888, true)
         val cv = Canvas(out)
+        featherCutShadows(out, cv)
         val h = out.height.toFloat()
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
         p.shader = LinearGradient(0f, h * 0.08f, out.width * 0.25f, h * 0.92f,
@@ -1172,7 +1216,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         color = Color.WHITE
         maskFilter = android.graphics.BlurMaskFilter(GLOW_BLUR, android.graphics.BlurMaskFilter.Blur.NORMAL)
     }
-    private val glowMasks = HashMap<Bitmap, Bitmap>()
+    private val glowMasks = java.util.concurrent.ConcurrentHashMap<Bitmap, Bitmap>()
     private val cutOut = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT) }
     private val glowBitmaps = HashMap<Any, Bitmap>()
     private val glowDraw = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -1274,39 +1318,35 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         return inside
     }
 
-    /** [mask] (n x n) blurred by three box passes of radius [r]: close to a Gaussian, and smooth. */
-    private fun blurred(mask: BooleanArray, n: Int, r: Int): FloatArray {
-        var a = FloatArray(n * n) { if (mask[it]) 1f else 0f }
-        repeat(3) {
-            for (horizontal in booleanArrayOf(true, false)) {
-                val b = FloatArray(n * n)
-                for (y in 0 until n) for (x in 0 until n) {
-                    var sum = 0f
-                    for (d in -r..r) {
-                        val xx = if (horizontal) x + d else x
-                        val yy = if (horizontal) y else y + d
-                        if (xx in 0 until n && yy in 0 until n) sum += a[yy * n + xx]
-                    }
-                    b[y * n + x] = sum / (2 * r + 1)
-                }
-                a = b
-            }
-        }
-        return a
-    }
-
     /**
-     * The glow image for [src]: a soft white bloom that is brightest against the icon's edge and fades
-     * out a little way around it, following its outer shape only loosely; none shows through its
-     * holes. It covers the icon plus a [SIL_BORDER]-cell margin.
+     * The glow image for [src], as measured on the PSP (PPSSPP, at the height of the pulse): the icon's
+     * holes fill nearly white (0.88), and a halo hugs its outline, brightest (0.47) a little way out (an
+     * eighth of the icon's radius) and halving every fifth of the radius, gone about one radius out.
+     * It covers the icon plus a [SIL_BORDER]-cell margin; the icon itself is cut out.
      */
     private fun glowImage(src: Bitmap): Bitmap {
         val n = SIL_SIZE + 2 * SIL_BORDER
-        val haze = blurred(silhouette(src, 3), n, 3)
-        val band = blurred(silhouette(src, 1), n, 1)
+        val inside = silhouette(src, 0)
+        var area = 0
+        for (v in inside) if (v) area++
+        val radius = sqrt(area / Math.PI.toFloat()).coerceAtLeast(4f)
+        // The outline's cells, for each outside cell's distance from it.
+        val edge = ArrayList<Int>()
+        for (j in 0 until n * n) {
+            if (!inside[j]) continue
+            val x = j % n; val y = j / n
+            if (DIRS.any { (dx, dy) -> val nx = x + dx; val ny = y + dy; nx !in 0 until n || ny !in 0 until n || !inside[ny * n + nx] }) edge.add(j)
+        }
         val px = IntArray(n * n) { j ->
-            val v = (haze[j] * 0.5f + band[j] * 0.42f).coerceAtMost(1f)
-            ((v * 255).toInt() shl 24) or 0xFFFFFF
+            val v = if (inside[j] || edge.isEmpty()) 0.88f else {
+                val x = j % n; val y = j / n
+                var best = Float.MAX_VALUE
+                for (e in edge) { val dx = (e % n - x).toFloat(); val dy = (e / n - y).toFloat(); best = min(best, dx * dx + dy * dy) }
+                val d = (sqrt(best) - 0.5f) / radius // past the outline, in radii
+                val peak = 0.13f
+                if (d < peak) 0.47f * (0.8f + 0.2f * (d / peak).coerceAtLeast(0f)) else 0.47f * exp(-(d - peak) / 0.32f)
+            }
+            ((v.coerceIn(0f, 1f) * 255).toInt() shl 24) or 0xFFFFFF
         }
         val field = Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888)
         val size = n * 5
@@ -1388,18 +1428,21 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         text.textAlign = Paint.Align.RIGHT
         textAlpha(255)
         val level = batteryLevel()
-        // Battery, PSP style: an outlined cell with up to three bars, its tip on the left.
-        val bx = vw - 26f
+        // Battery, PSP style: an outlined cell with up to three bars, its tip on the left. Proportions as
+        // measured in PPSSPP: the body 1.73 times as wide as tall, the bars evenly spaced inside it with
+        // equal gaps at both ends, the tip and bars centred on its middle.
+        val bx = vw - 24.4f
         val right = bx - 12f
         // Fast charging puts a small lightning bolt between the clock and the battery.
         c.drawText(str, if (fastCharging) right - 10f else right, 17.2f, text)
         fill.style = Paint.Style.STROKE
-        fill.strokeWidth = 1.3f
+        fill.strokeWidth = 1.1f
         fill.color = Color.WHITE
         fill.setShadowLayer(2f, 0f, 0.5f, 0x88000000.toInt())
-        c.drawRoundRect(RectF(bx, 6.4f, bx + 21f, 17.6f), 1.2f, 1.2f, fill)
+        val bw = 19.4f
+        c.drawRoundRect(RectF(bx, 6.4f, bx + bw, 17.6f), 1.2f, 1.2f, fill)
         fill.style = Paint.Style.FILL
-        c.drawRect(bx - 2.6f, 9.6f, bx, 14.4f, fill)
+        c.drawRect(bx - 2.6f, 9.9f, bx, 14.1f, fill)
         val bars = when {
             // Charging: the bars fill up one by one and start over, as on the PSP.
             charging -> ((System.nanoTime() / CHARGE_STEP_NS) % 4).toInt()
@@ -1409,7 +1452,13 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             else -> 0
         }
         // The bars fill from the right, away from the tip.
-        for (i in 0 until bars) c.drawRect(bx + 15f - i * 5.6f, 8.8f, bx + 19f - i * 5.6f, 15.2f, fill)
+        val inner = bw - 1.1f
+        val barW = 2.6f
+        val gap = (inner - 3 * barW) / 4
+        for (i in 0 until bars) {
+            val r = bx + 0.55f + inner - gap - i * (barW + gap)
+            c.drawRect(r - barW, 9.65f, r, 14.35f, fill)
+        }
         if (fastCharging) drawBolt(c, bx - 9f, 12f)
         fill.clearShadowLayer()
     }
@@ -1505,6 +1554,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         if (popupColours) { drawColourPanel(c, p, a); return }
         val left = vw - POPUP_W * a
         // Eased, not linear: a straight ramp ends in a visible edge where it meets the solid dark.
+        fill.color = Color.WHITE // full alpha: the paint's alpha would thin the shade
         fill.shader = LinearGradient(left - 24f, 0f, left + 56f, 0f, EDGE_COLORS, EDGE_STOPS, Shader.TileMode.CLAMP)
         c.drawRect(left - 24f, 0f, vw, SCREEN_H, fill)
         fill.shader = null
@@ -1513,11 +1563,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         for (i in p.entries.indices) {
             val y = top + i * POPUP_ROW
             if (y < 6f || y > SCREEN_H - 2f) continue
-            if (i == p.sel) {
-                fill.shader = LinearGradient(left + 4f, 0f, left + 34f, 0f, 0x00FFFFFF, 0x30FFFFFF, Shader.TileMode.CLAMP)
-                c.drawRect(left + 4f, y - 11f, vw, y + 11f, fill)
-                fill.shader = null
-            }
+            if (i == p.sel) drawSelBar(c, left + 4f, y - 9f, y + 9f, a)
             text.textAlign = Paint.Align.LEFT
             text.textSize = 13f
             val rowAlpha = (if (i == p.sel) 1f else 0.7f) * a
@@ -1560,11 +1606,12 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
      */
     private fun drawColourPanel(c: Canvas, p: Popup?, a: Float) {
         val left = vw - COLOUR_W * a
-        fill.color = Color.BLACK
-        fill.alpha = (a * 0x2C).toInt()
-        c.drawRect(left, 0f, vw, SCREEN_H, fill)
-        fill.shader = LinearGradient(left - 6f, 0f, left + 2f, 0f, intArrayOf(0x00000000, argbBlack(0.22f * a), 0x00000000), null, Shader.TileMode.CLAMP)
-        c.drawRect(left - 6f, 0f, left + 2f, SCREEN_H, fill)
+        // The very same shade as every other options panel, as wide and fading in from the right;
+        // the colours sit in a column at its right edge.
+        val shade = vw - POPUP_W * a
+        fill.color = Color.WHITE
+        fill.shader = LinearGradient(shade - 24f, 0f, shade + 56f, 0f, EDGE_COLORS, EDGE_STOPS, Shader.TileMode.CLAMP)
+        c.drawRect(shade - 24f, 0f, vw, SCREEN_H, fill)
         fill.shader = null
         val cs = p?.colours ?: return
         val x0 = left + 5f
@@ -1573,12 +1620,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             if (y < COLOUR_TOP - 8f || y > COLOUR_BOTTOM + 8f) continue
             // Rows passing under the arrows fade out.
             val ra = a * ((y - (COLOUR_TOP - 8f)) / 8f).coerceIn(0f, 1f) * (((COLOUR_BOTTOM + 8f) - y) / 8f).coerceIn(0f, 1f)
-            if (i == p.sel) {
-                fill.shader = LinearGradient(0f, y - 7f, 0f, y + 7f,
-                    intArrayOf(argbWhite(0.08f * ra), argbWhite(0.30f * ra), argbWhite(0.08f * ra)), null, Shader.TileMode.CLAMP)
-                c.drawRect(left, y - 7f, vw, y + 7f, fill)
-                fill.shader = null
-            }
+            if (i == p.sel) drawSelBar(c, left, y - 8.5f, y + 8.5f, ra)
             val sw = cs(i)
             if (sw != null) {
                 val r = RectF(x0, y - 6.25f, x0 + 12.5f, y + 6.25f)
@@ -1607,6 +1649,26 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
             arrow.reset(); arrow.moveTo(ax - 3.5f, SCREEN_H - 6.5f); arrow.lineTo(ax + 3.5f, SCREEN_H - 6.5f); arrow.lineTo(ax, SCREEN_H - 2.5f); arrow.close()
             c.drawPath(arrow, fill)
         }
+    }
+
+    /**
+     * The chosen row's bar, as in the PSP's colour picker (measured in PPSSPP): a glassy band with
+     * bright rims along its top and bottom and a faint middle, a little brighter towards the right,
+     * coming in softly at its left end. Every options panel uses it.
+     */
+    private fun drawSelBar(c: Canvas, left: Float, top: Float, bottom: Float, a: Float) {
+        if (a <= 0f) return
+        fill.shader = LinearGradient(0f, top, 0f, bottom, intArrayOf(
+            argbWhite(0.05f * a), argbWhite(0.20f * a), argbWhite(0.10f * a), argbWhite(0.045f * a),
+            argbWhite(0.10f * a), argbWhite(0.21f * a), argbWhite(0.05f * a)), SEL_BAR_STOPS, Shader.TileMode.CLAMP)
+        // The left end eases in over a few pixels.
+        fill.alpha = (a * 110).toInt(); c.drawRect(left, top, left + 2f, bottom, fill)
+        fill.alpha = (a * 200).toInt(); c.drawRect(left + 2f, top, left + 4f, bottom, fill)
+        fill.alpha = 255; c.drawRect(left + 4f, top, vw, bottom, fill)
+        // Brighter towards the right.
+        fill.shader = LinearGradient(left + 4f, 0f, vw, 0f, argbWhite(0f), argbWhite(0.06f * a), Shader.TileMode.CLAMP)
+        c.drawRect(left + 4f, top + 1f, vw, bottom - 1f, fill)
+        fill.shader = null
     }
 
     private fun argbWhite(a: Float) = ((a.coerceIn(0f, 1f) * 255).toInt() shl 24) or 0xFFFFFF
@@ -1797,6 +1859,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         private val EDGE_STOPS = floatArrayOf(0f, 0.25f, 0.5f, 0.75f, 1f)
         private val EDGE_COLORS = intArrayOf(0x00000000, 0x0E000000, 0x48000000, 0x8E000000.toInt(), 0xB0000000.toInt())
         const val POPUP_ROW = 26f
+        private val SEL_BAR_STOPS = floatArrayOf(0f, 0.06f, 0.22f, 0.5f, 0.78f, 0.94f, 1f)
         // The PSP's colour picker, measured from its screen: a 120-wide column, rows 18 apart, the
         // first row at 117 with the list at its top, and rows shown between 15 and 256.
         const val COLOUR_W = 120f
@@ -1812,7 +1875,7 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         /** The reorder spring's angular frequency: about a quarter second to settle. */
         private const val SPRING_W = 17f
         const val SIL_SIZE = 40
-        const val SIL_BORDER = 12
+        const val SIL_BORDER = 22
         private val DIRS = arrayOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)
         const val CHARGE_STEP_NS = 600_000_000L // one more bar every 0.6 s while charging
         const val CHARGE_FRAME_MS = 150L

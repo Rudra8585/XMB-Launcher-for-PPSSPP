@@ -36,6 +36,9 @@ object Look {
  * symbol over a soft drop shadow, or a console drawn by ConsoleArt (shared with the app).
  */
 object Icons {
+    /** Drawn this many pixels across: sharp up to the icons' size on a 4K screen (the shapes are laid out for 128). */
+    private const val ICON = 384
+    private const val S = ICON / 128f
     private val cache = HashMap<String, Bitmap>()
 
     fun icon(name: String): Bitmap = cache.getOrPut(name) {
@@ -45,7 +48,8 @@ object Icons {
     /** A console's icon in the Game menu. */
     fun consoleIcon(c: Console): Bitmap = cache.getOrPut("console:${c.key}") {
         when (c) {
-            Console.PSP -> icon("psp")
+            // The PSP keeps the app's own drawing, also with an icon pack (as on the phone).
+            Console.PSP -> defaultIcon("psp")
             Console.PS1, Console.PS2 -> icon(c.key)
             Console.PS3 -> icon("ps2")
             else -> shadowed { cv, n -> ConsoleArt(cv, n).device(c) }
@@ -64,49 +68,49 @@ object Icons {
     /** The "+" at the end of the Game menu. */
     fun addIcon(): Bitmap = cache.getOrPut("add") {
         shadowed { c, n ->
-            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 7f }
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 7f * S }
             c.drawCircle(n / 2f, n / 2f, n * 0.36f, p)
-            p.strokeWidth = 9f
+            p.strokeWidth = 9f * S
             p.strokeCap = Paint.Cap.ROUND
             c.drawLine(n / 2f, n * 0.32f, n / 2f, n * 0.68f, p)
             c.drawLine(n * 0.32f, n / 2f, n * 0.68f, n / 2f, p)
         }
     }
 
-    /** Draws a 128px white shape with [draw], over the same soft shadow the built-in icons have. */
+    /** Draws an [ICON]-pixel white shape with [draw], over the same soft shadow the built-in icons have. */
     private fun shadowed(draw: (Canvas, Int) -> Unit): Bitmap {
-        val n = 128
+        val n = ICON
         val shape = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
         draw(Canvas(shape), n)
         val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
         val c = Canvas(b)
         val blur = Paint().apply {
             alpha = 110
-            maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
+            maskFilter = BlurMaskFilter(5f * S, BlurMaskFilter.Blur.NORMAL)
         }
-        c.drawBitmap(shape.extractAlpha(), 0f, 4f, blur)
+        c.drawBitmap(shape.extractAlpha(), 0f, 4f * S, blur)
         c.drawBitmap(shape, 0f, 0f, null)
         return b
     }
 
     /** As AssetPack.defaultIcon: the drawable inset 10 pixels, tinted black for the shadow, then white. */
     private fun defaultIcon(name: String): Bitmap {
-        val size = 128
+        val size = ICON
         val b = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(b)
-        val shape = drawable(name, size - 20)
+        val shape = drawable(name, size - (20 * S).toInt())
         if (shape == null) {
-            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 9f; color = Color.WHITE }
-            c.drawRoundRect(RectF(20f, 20f, size - 20f, size - 20f), 18f, 18f, p)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 9f * S; color = Color.WHITE }
+            c.drawRoundRect(RectF(20f * S, 20f * S, size - 20f * S, size - 20f * S), 18f * S, 18f * S, p)
             return b
         }
         val white = tint(shape, 0xFFFFFF)
         val blur = Paint().apply {
             alpha = 110
-            maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
+            maskFilter = BlurMaskFilter(5f * S, BlurMaskFilter.Blur.NORMAL)
         }
-        c.drawBitmap(white.extractAlpha(), 10f, 14f, blur)
-        c.drawBitmap(white, 10f, 10f, null)
+        c.drawBitmap(white.extractAlpha(), 10f * S, 14f * S, blur)
+        c.drawBitmap(white, 10f * S, 10f * S, null)
         return b
     }
 

@@ -44,7 +44,11 @@ class IntroView(
     // Its own paint: a translucent colour left on [paint] would also fade the white wash under it.
     private val veil = Paint()
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
-    private val sceFont = Typeface.create("sans-serif", Typeface.NORMAL)
+    private val sceFont = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    /** The font chosen in Theme Settings › Font, for the boot message; the medium sans when unset. */
+    var font: Typeface? = null
+    /** Seconds into the power-on scene by the waves' clock, if set (see Waves.bootSeconds). */
+    var clock: (() -> Float)? = null
     private val logoFont = Typeface.create("sans-serif-light", Typeface.NORMAL)
 
     private val duration = if (mode == Mode.BOOT) BOOT_END else GAME_END
@@ -61,7 +65,12 @@ class IntroView(
     }
 
     override fun onDraw(canvas: Canvas) {
-        val t = if (frozenAt >= 0f) frozenAt else (System.nanoTime() - start) / 1e9f
+        // The boot plays a little slower than the PSP's (WaveShader.BOOT_PACE), in step with the waves.
+        val pace = if (mode == Mode.BOOT) WaveShader.BOOT_PACE else 1f
+        // The power-on scene follows the waves' own clock when it has one, so the message and the lines
+        // stay together even when the first frames are slow to come.
+        val shared = if (mode == Mode.BOOT) clock?.invoke() else null
+        val t = if (frozenAt >= 0f) frozenAt else shared ?: ((System.nanoTime() - start) / 1e9f / pace)
         if (!cued && t >= (if (mode == Mode.BOOT) BOOT_CUE else GAME_CUE)) { cued = true; onCue() }
         if (mode == Mode.BOOT) drawBoot(canvas, t) else drawGame(canvas, t)
         if (frozenAt >= 0f) return
@@ -86,15 +95,16 @@ class IntroView(
         val w = width.toFloat()
         val h = height.toFloat()
         val label = bootText ?: return
-        val words = phase(t, 0.0f, 0.15f) * (1f - phase(t, 1.45f, 1.7f))
+        val words = phase(t, 0.25f, 1.1f) * (1f - phase(t, 1.45f, 1.7f)) // fades in slowly, after the lines
         if (words > 0f) {
-            // Small and light enough to sit between the two hairlines, spaced out rather than stretched.
-            text.typeface = sceFont
-            text.textSize = h * 0.028f
-            text.letterSpacing = 0.16f
-            fitWidth(label, w * 0.37f)
+            // About the PSP's size, a little smaller: capitals a thirty-fifth of the screen's height tall,
+            // the line spanning 38% of a 16:9 screen's width, letters set close and drawn wide.
+            text.typeface = font ?: sceFont
+            text.textSize = h * 0.043f
+            text.letterSpacing = 0f
+            fitWidth(label, minOf(h * 0.67f, w * 0.9f))
             text.color = argb(words, 0xFFFFFF)
-            c.drawText(label, w / 2, h * 0.497f + text.textSize * 0.36f, text)
+            c.drawText(label, w / 2, h * 0.4945f + text.textSize * 0.36f, text)
             text.textScaleX = 1f
         }
     }

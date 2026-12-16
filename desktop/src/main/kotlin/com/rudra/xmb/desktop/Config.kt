@@ -90,6 +90,10 @@ object Config {
         set(v) = setStr("sfxVolume", v.toString())
 
     /** A game's own music plays while the cursor rests on it. */
+    var iconVideo: Boolean
+        get() = bool("iconVideo", true)
+        set(v) = setBool("iconVideo", v)
+
     var gameMusic: Boolean
         get() = bool("gameMusic", true)
         set(v) = setBool("gameMusic", v)
@@ -99,7 +103,7 @@ object Config {
         set(v) = setBool("bgm", v)
     /** Theme Settings › XMB Icons: the loaded icon pack's look, or the original. */
     var useIconPack: Boolean
-        get() = bool("useIconPack", false)
+        get() = (System.getenv("XMB_ICONPACK") == "1" && System.getenv("XMB_SCRIPT") != null) || bool("useIconPack", false) // the first: test runs only
         set(v) = setBool("useIconPack", v)
     /** The player's own SteamGridDB API key, for game art (never shown or logged). */
     var sgdbKey: String?

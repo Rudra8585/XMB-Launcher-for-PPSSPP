@@ -16,10 +16,19 @@ object Bench {
         repeat(30) { w.renderOnce(1920, 1080) }
         println("boot waves: ${(System.nanoTime() - t) / 30 / 100_000 / 10.0} ms")
 
+        // XMB_SWATCHCPU=folder: the same swatches drawn by the processor fallback (style from XMB_SWATCHSTYLE).
+        System.getenv("XMB_SWATCHCPU")?.let { dir ->
+            Themes.colours.forEachIndexed { i, base ->
+                val cw = Waves().apply { style = System.getenv("XMB_SWATCHSTYLE")?.toInt() ?: 1; setPalette(base) }
+                repeat(120) { cw.renderOnce(480, 272) } // the colours ease in
+                javax.imageio.ImageIO.write(cw.lastFrame(), "png", java.io.File(dir, "c%02d_n.png".format(i)))
+            }
+        }
+
         val gl = GlWaves.create()
         if (gl != null) {
             val out = IntArray(1920 * 1080)
-            val c = FloatArray(27) { 0.5f }
+            val c = FloatArray(54) { 0.5f }
             repeat(5) { gl.render(1920, 1080, it.toFloat(), c, 1f, 1000f, out) }
             t = System.nanoTime()
             repeat(60) { gl.render(1920, 1080, it * 0.03f, c, 1f, 1000f, out) }
@@ -27,9 +36,23 @@ object Bench {
             val img = java.awt.image.BufferedImage(1920, 1080, java.awt.image.BufferedImage.TYPE_INT_RGB)
             Themes.current("original").let { p ->
                 fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
-                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9])
+                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b }
                 gl.render(1920, 1080, 20f, cc, 1f, 1000f, (img.raster.dataBuffer as java.awt.image.DataBufferInt).data)
                 javax.imageio.ImageIO.write(img, "png", java.io.File(System.getProperty("java.io.tmpdir"), "xmb-gl-waves.png"))
+            }
+            // XMB_BOOTFRAMES=folder: the power-on scene in Pink at set moments, each style, for checking against the PSP.
+            System.getenv("XMB_BOOTFRAMES")?.let { dir ->
+                // XMB_BOOTSIZE=WxH renders larger (default 480x270).
+                val (bw, bh) = (System.getenv("XMB_BOOTSIZE") ?: "480x270").split('x').map { it.toInt() }
+                val small = java.awt.image.BufferedImage(bw, bh, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
+                val p = Themes.current(System.getenv("XMB_BOOTTHEME") ?: "Pink")
+                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b }
+                val times = (System.getenv("XMB_BOOTTIMES") ?: "2.1,2.28,2.41,2.48,2.58,2.67,2.79,2.93,3.13,3.28,3.49,3.83,4.34,5.51").split(',').map { it.toFloat() }
+                for (style in 0..2) for (bt in times) {
+                    gl.render(bw, bh, bt, cc, 1f, bt, (small.raster.dataBuffer as java.awt.image.DataBufferInt).data, style = style)
+                    javax.imageio.ImageIO.write(small, "png", java.io.File(dir, "s%d_%04d.png".format(style, (bt * 1000).toInt())))
+                }
             }
             // XMB_SWATCHES=folder: every colour as Waves Classic, plain and vibrant, for checking against the PSP.
             System.getenv("XMB_SWATCHES")?.let { dir ->
@@ -37,8 +60,9 @@ object Bench {
                 fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
                 Themes.colours.forEachIndexed { i, base ->
                     for ((tag, p) in listOf("n" to base, "v" to Themes.vivid(base))) {
-                        val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9])
-                        gl.render(480, 272, 20f, cc, 1f, 1000f, (small.raster.dataBuffer as java.awt.image.DataBufferInt).data, style = 1)
+                        val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b }
+                        gl.render(480, 272, 20f, cc, 1f, 1000f, (small.raster.dataBuffer as java.awt.image.DataBufferInt).data,
+                            style = System.getenv("XMB_SWATCHSTYLE")?.toInt() ?: 1)
                         javax.imageio.ImageIO.write(small, "png", java.io.File(dir, "c%02d_%s.png".format(i, tag)))
                     }
                 }

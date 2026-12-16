@@ -223,7 +223,9 @@ class Library(private val onChange: () -> Unit) {
         val idFile = File(dir, "id.txt")
         // "snd": folders read before game music was kept are read again once, for their SND0.AT3.
         val sndMark = File(dir, "snd.v1")
-        if (!titleFile.isFile || !sndMark.isFile) {
+        // "icon1": and again for the animated icon (ICON1.PMF).
+        val icon1Mark = File(dir, "icon1.v1")
+        if (!titleFile.isFile || !sndMark.isFile || !icon1Mark.isFile) {
             val assets = try {
                 ChannelSource(FileInputStream(f)).use { GameImage.extract(it, f.name) }
             } catch (e: Exception) {
@@ -234,7 +236,9 @@ class Library(private val onChange: () -> Unit) {
             assets.pic0?.let { File(dir, "PIC0.PNG").writeBytes(it) }
             assets.pic1?.let { File(dir, "PIC1.PNG").writeBytes(it) }
             assets.snd0?.let { File(dir, "SND0.AT3").writeBytes(it) }
+            assets.icon1?.let { File(dir, "ICON1.PMF").writeBytes(it) }
             sndMark.writeText("")
+            icon1Mark.writeText("")
             idFile.writeText((assets.sfo["DISC_ID"] as? String).orEmpty())
             val t = (assets.sfo["TITLE"] as? String)?.takeIf { it.isNotBlank() } ?: cleanTitle(f.nameWithoutExtension)
             titleFile.writeText(t)
@@ -243,6 +247,7 @@ class Library(private val onChange: () -> Unit) {
         return Game(
             "psp/${f.name}", Console.PSP, titleFile.readText().replace('\n', ' '), f, pic("ICON0.PNG"), pic("PIC0.PNG"), pic("PIC1.PNG"),
             discId = if (idFile.isFile) idFile.readText() else "", size = f.length(), snd0 = pic("SND0.AT3"),
+            icon1 = pic("ICON1.PMF"),
         )
     }
 

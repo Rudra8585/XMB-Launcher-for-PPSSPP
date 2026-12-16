@@ -186,42 +186,42 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
 
     /** The "+" at the end of the Game menu. */
     fun addIcon(): Bitmap = imported("icons/add.png")?.let { BitmapFactory.decodeFile(it.path) } ?: shadowed { c, n ->
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 7f }
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 7f * S }
         c.drawCircle(n / 2f, n / 2f, n * 0.36f, p)
-        p.strokeWidth = 9f
+        p.strokeWidth = 9f * S
         p.strokeCap = Paint.Cap.ROUND
         c.drawLine(n / 2f, n * 0.32f, n / 2f, n * 0.68f, p)
         c.drawLine(n * 0.32f, n / 2f, n * 0.68f, n / 2f, p)
     }
-    /** Draws a 128px white shape with [draw], over the same soft shadow the built-in icons have. */
+    /** Draws an [ICON]-pixel white shape with [draw], over the same soft shadow the built-in icons have. */
     private fun shadowed(draw: (Canvas, Int) -> Unit): Bitmap {
-        val n = 128
+        val n = ICON
         val shape = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
         draw(Canvas(shape), n)
         val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
         val c = Canvas(b)
         val blur = Paint().apply {
             alpha = 110
-            maskFilter = android.graphics.BlurMaskFilter(5f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            maskFilter = android.graphics.BlurMaskFilter(5f * S, android.graphics.BlurMaskFilter.Blur.NORMAL)
         }
-        c.drawBitmap(shape.extractAlpha(), 0f, 4f, blur)
+        c.drawBitmap(shape.extractAlpha(), 0f, 4f * S, blur)
         c.drawBitmap(shape, 0f, 0f, null)
         shape.recycle()
         return b
     }
 
     private fun defaultIcon(name: String): Bitmap {
-        val size = 128
+        val size = ICON
         val b = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(b)
         val res = DEFAULT_ICONS[name]
         val drawable = res?.let { ctx.getDrawable(it)?.mutate() }
         if (drawable == null) {
-            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 9f; color = Color.WHITE }
-            c.drawRoundRect(RectF(20f, 20f, size - 20f, size - 20f), 18f, 18f, p)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 9f * S; color = Color.WHITE }
+            c.drawRoundRect(RectF(20f * S, 20f * S, size - 20f * S, size - 20f * S), 18f * S, 18f * S, p)
             return b
         }
-        val inset = 10
+        val inset = (10 * S).toInt()
         drawable.setBounds(inset, inset, size - inset, size - inset)
         // Shadow: the same shape in translucent black, a little lower, softened.
         val shadow = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -229,9 +229,9 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
         drawable.draw(Canvas(shadow))
         val blur = Paint().apply {
             alpha = 110
-            maskFilter = android.graphics.BlurMaskFilter(5f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            maskFilter = android.graphics.BlurMaskFilter(5f * S, android.graphics.BlurMaskFilter.Blur.NORMAL)
         }
-        c.drawBitmap(shadow.extractAlpha(), 0f, 4f, blur)
+        c.drawBitmap(shadow.extractAlpha(), 0f, 4f * S, blur)
         shadow.recycle()
         drawable.setTint(Color.WHITE)
         drawable.draw(c)
@@ -239,6 +239,9 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
     }
 
     companion object {
+        /** Built-in icons are drawn this many pixels across, sharp on large phone screens (laid out for 128). */
+        private const val ICON = 256
+        private const val S = ICON / 128f
         private const val MARKER = ".imported"
         private const val FONT = "font.ttf"
         private val AUDIO = listOf("ogg", "flac", "wav", "mp3", "m4a", "aac", "amr", "3gp", "mp4", "webm", "mkv")

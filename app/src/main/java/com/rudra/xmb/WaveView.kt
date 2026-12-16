@@ -73,6 +73,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
 
     private fun floatsOf(p: Themes.Palette) = floatArrayOf(
         *rgb(p.c0), *rgb(p.c1), *rgb(p.c2), *rgb(p.k[4]), *rgb(p.k[5]), *rgb(p.k[6]), *rgb(p.k[7]), *rgb(p.k[8]), *rgb(p.k[9]),
+        *rgb(p.o[0]), *rgb(p.o[1]), *rgb(p.o[2]), *rgb(p.o[3]), *rgb(p.o[4]), *rgb(p.o[5]), *rgb(p.o[6]), *rgb(p.o[7]), *rgb(p.o[8]),
     )
 
     private fun rgb(c: Int) = floatArrayOf(((c shr 16) and 255) / 255f, ((c shr 8) and 255) / 255f, (c and 255) / 255f)
@@ -94,6 +95,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
         private var uPos = 0; private var uRes = 0; private var uTime = 0; private var uC0 = 0; private var uC1 = 0
         private var uC2 = 0; private var uBright = 0; private var uBoot = 0; private var uStyle = 0
         private val uK = IntArray(6)
+        private val uO = IntArray(9)
         private var bright = 1f
         private var brightAt = 0L
 
@@ -119,6 +121,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
             uBoot = GLES20.glGetUniformLocation(program, "uBoot")
             uStyle = GLES20.glGetUniformLocation(program, "uStyle")
             for (i in 0 until 6) uK[i] = GLES20.glGetUniformLocation(program, "uK$i")
+            for (i in 0 until 9) uO[i] = GLES20.glGetUniformLocation(program, "uO$i")
         }
 
         override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -158,6 +161,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
             GLES20.glUniform3f(uC1, colors[3], colors[4], colors[5])
             GLES20.glUniform3f(uC2, colors[6], colors[7], colors[8])
             for (i in 0 until 6) GLES20.glUniform3f(uK[i], colors[9 + i * 3], colors[10 + i * 3], colors[11 + i * 3])
+            for (i in 0 until 9) GLES20.glUniform3f(uO[i], colors[27 + i * 3], colors[28 + i * 3], colors[29 + i * 3])
             GLES20.glUniform1f(uBright, bright)
             GLES20.glUniform1f(uBoot, bootTime())
             GLES20.glUniform1f(uStyle, style.toFloat())
@@ -170,7 +174,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
             if (frozen >= 0f) return frozen
             val startAt = bootStart
             if (startAt == 0L) return DONE
-            val t = (System.nanoTime() - startAt) / 1e9f
+            val t = (System.nanoTime() - startAt) / 1e9f / WaveShader.BOOT_PACE
             if (t > BOOT_SECONDS) bootStart = 0L
             return t
         }
@@ -199,7 +203,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
         /** After this many seconds the power-on scene has fully become the resting waves. */
         private const val BOOT_SECONDS = 4f
         /** Colours handed to the shader: the modern gradient's three, then the PSP backdrop's four. */
-        private const val N = 27
+        private const val N = 54
         private const val DONE = 1000f
         private const val LOW_SCALE = 0.6f
         private const val COLUMNS = WaveShader.COLUMNS

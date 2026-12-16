@@ -6,21 +6,31 @@ package com.rudra.xmb
  *
  * uStyle: 0 Waves Modern, 1 Waves Classic, 2 Original (the PSP's soft layered background).
  * uC0..uC2 are the modern gradient (dark to light); uK0..uK5 the PSP's own backdrop for the theme
- * colour, as measured from its screen: top left, top right, bottom left and bottom middle.
+ * colour, as measured from its screen: top left, top right, bottom left and bottom middle; uO0..uO8
+ * its Original background (Themes.Palette.o).
  */
 object WaveShader {
+
+    /**
+     * How much slower than the PSP the power-on scene plays: every time in it (here, in IntroView and
+     * the menu's arrival) is stretched by this, so it all stays in step.
+     */
+    const val BOOT_PACE = 1.1f
+
     /** Columns the wave shapes are worked out at; blending across one is far below a pixel's error. */
     const val COLUMNS = 256
 
     // The power-on scene, in seconds from the first light (uBoot), timed against the PSP's own
     // (system software 6.61 in PPSSPP):
-    //   0.0   a bundle of eight metal hairlines and the boot message fade in across the middle, slowly
+    //   0.0   a bundle of eight metal hairlines fades in from black (0.42 s) with the boot message, slowly
     //         spreading apart; a grey glow rising
     //         from the bottom
     //   1.1   the lines and the glow take on the theme colour; the message fades out at 1.45
     //   1.6   a coloured haze gathers round the lines
-    //   2.45  the lines burst into the waves, large and fast, as the black lifts (2.4 to 3.6)
-    //   3.65  the waves have settled; the clock and then the menu come in (MainActivity)
+    //   2.45  the lines burst: the waves peel off them, large and fast, lighting the screen outwards from
+    //         the lines, but dim (a fifth as bright up top, three quarters at the bottom)
+    //   2.95  everything brightens together to full by 3.45, as the waves settle
+    //   3.5   the clock and then the menu come in (MainActivity)
     const val VERTEX = """
         attribute vec2 aPos;
         uniform vec2 uRes;
@@ -32,15 +42,22 @@ object WaveShader {
         varying vec4 vShim;  // and the shimmer along its rim
 
         float settle() {
-            float x = clamp((uBoot - 2.45) / 1.25, 0.0, 1.0);
+            float x = clamp((uBoot - 2.45) / 1.0, 0.0, 1.0);
             return 1.0 - (1.0 - x) * (1.0 - x);
+        }
+
+        // How far the waves have run ahead while they burst: they speed up smoothly from their resting
+        // pace, race (up to 11 times as fast) and ease back, so the motion never jumps.
+        float race() {
+            float x = clamp((uBoot - 2.45) / 1.0, 0.0, 1.0);
+            return 5.0 * (x - sin(6.2832 * x) / 6.2832) - 5.0;
         }
 
         // s = 0: the big, fast swell the lines bend into; s = 1: the resting waves.
         float curve(float x, float t, float base, float amp, float freq, float phase, float s) {
             float u = 1.0 - s;
             amp *= 1.0 + 2.4 * u;
-            t -= 7.0 * u * u; // runs ahead while unsettled, so the waves race, then slow down
+            t += race();
             phase += 1.8 * u;
             return base
                 + amp * sin(x * freq + t * 0.28 + phase)
@@ -49,7 +66,8 @@ object WaveShader {
         }
 
         float ribbon(float x, float fi, float s) {
-            return curve(x, uTime + fi * 7.0, 0.60 + fi * 0.035, 0.035 + fi * 0.008, 1.05 + fi * 0.21, fi * 2.1, s);
+            // They grow straight out of the boot lines, then sink to rest lower down as they settle.
+            return curve(x, uTime + fi * 7.0, mix(0.445, 0.60, s) + fi * 0.035, 0.035 + fi * 0.008, 1.05 + fi * 0.21, fi * 2.1, s);
         }
 
         // Waves Classic: one edge of the PSP's own waves (system software 6.61), traced from its screen:
@@ -57,7 +75,7 @@ object WaveShader {
         // Unsettled (k > 0, at power-on) they swell and race the same way the modern ribbons do.
         // The same numbers are in the PC's processor fallback (Waves.kt, CLASSIC).
         float rim(float u, float t, float k, float c, float a, float lam, float w, float ph, float b, float lam2, float w2, float ph2) {
-            return c + (1.0 + 2.4 * k) * (a * sin(6.2832 * u / lam + w * t + ph) + b * sin(6.2832 * u / lam2 + w2 * t + ph2));
+            return c + (1.0 + 3.4 * k) * (a * sin(6.2832 * u / lam + w * t + ph) + b * sin(6.2832 * u / lam2 + w2 * t + ph2));
         }
 
         float shimmer(float x, float fi) {
@@ -70,7 +88,7 @@ object WaveShader {
             float s = settle();
             float u = vUv.x;
             float k = 1.0 - s;
-            float t = uTime - 7.0 * k * k;
+            float t = uTime + race();
             if (uStyle > 1.5) {
                 // Original: two soft layers, nearly parallel, swaying slowly over half a minute or so.
                 // The same numbers are in Waves.kt (ORIGINAL).
@@ -110,6 +128,15 @@ object WaveShader {
         uniform vec3 uK3;
         uniform vec3 uK4;
         uniform vec3 uK5;
+        uniform vec3 uO0;
+        uniform vec3 uO1;
+        uniform vec3 uO2;
+        uniform vec3 uO3;
+        uniform vec3 uO4;
+        uniform vec3 uO5;
+        uniform vec3 uO6;
+        uniform vec3 uO7;
+        uniform vec3 uO8;
         uniform float uBright;
         uniform float uBoot;
         uniform float uStyle;
@@ -128,21 +155,25 @@ object WaveShader {
             return y < 0.56 ? mix(top, mid, clamp((y - 0.03) / 0.53, 0.0, 1.0)) : mix(mid, bot, (y - 0.56) / 0.42);
         }
 
-        // One Waves Classic edge: how much white it lays over a point d below it. A fine bright rim that
-        // brightens to the right, a soft glow and a translucent sheet hanging below.
-        float classicEdge(float d, float px, float u, float strength, float sheet) {
-            float core = max(px * 1.6, 0.003);
-            float a = exp(-abs(d) / core) * 0.5 * (0.6 + 0.4 * u);
-            // Measured: across the screen the PSP's waves add only about 5% white, so the glow and the
-            // sheet are faint.
-            a += exp(-abs(d) / 0.018) * 0.08;
-            if (d > 0.0) a += exp(-d / sheet) * 0.05;
+        // One Waves Classic edge: how much white it lays over a point d below it. As measured in PPSSPP,
+        // each edge is crisp on one side and glows off on the other, over about a twentieth of the screen
+        // (white falling by half every 1.1%), with a faint sheet beyond. [side] is the glowing side: 1 below
+        // (the waves from the upper line), -1 above (those from the lower one); [widen] broadens the glow.
+        float classicEdge(float d, float px, float u, float strength, float side, float widen) {
+            float c = max(px * 1.3, 0.0015);
+            float s = d * side;
+            float a = exp(-abs(d) / c) * 0.3 * (0.8 + 0.2 * u);
+            a += s >= 0.0 ? exp(-s / (0.016 * widen)) * 0.4 + exp(-s / 0.09) * 0.04 : exp(s / c) * 0.4;
             return a * strength;
         }
 
-        // One Original layer: white that starts softly at its edge and thickens further down.
-        float originalLayer(float d) {
-            return smoothstep(-0.006, 0.006, d) * (0.14 + 0.33 * clamp(d / 0.6, 0.0, 1.0));
+        // The Original background (fitted colour by colour to the PSP's screen): a backdrop blended across
+        // from a fifth of the way in, and down from the top through the middle to the bottom.
+        vec3 originalBack(vec2 uv) {
+            float s = clamp((uv.x - 0.18) / 0.82, 0.0, 1.0);
+            vec3 l = uv.y < 0.5 ? mix(uO0, uO2, uv.y / 0.5) : mix(uO2, uO4, (uv.y - 0.5) / 0.5);
+            vec3 r = uv.y < 0.5 ? mix(uO1, uO3, uv.y / 0.5) : mix(uO3, uO5, (uv.y - 0.5) / 0.5);
+            return mix(l, r, s);
         }
 
         // One hairline: its own weight, strength and metal light.
@@ -160,15 +191,22 @@ object WaveShader {
             return vec3(sheet * (1.0 - veil) + rim + glow);
         }
 
-        // Brightness along a metal hairline: edge to edge as on the PSP, with a long streak of light gliding
-        // along it that calms to an even shine by the time the colour has come in.
-        float metal(float u, float t, float dir, float speed, float offset, float grain) {
-            float pos = fract(offset + dir * t * speed);
-            float a = (u - pos) / (0.11 + 0.04 * grain);
-            float b = (u - pos + dir) / (0.11 + 0.04 * grain); // the same light wrapping around the end
-            float spot = (exp(-a * a) + exp(-b * b)) * (1.0 - smoothstep(1.2, 2.0, t));
-            float sheen = 0.55 + 0.15 * sin(u * (7.0 + 4.0 * grain) + dir * t * (1.7 + 1.3 * grain) + grain * 2.0);
-            return 0.75 * (sheen + 0.8 * spot);
+        // One streak of light shooting in along a hairline from the left edge, as on the PSP: it starts at
+        // [s] seconds, its head travels at half a screen a second with the line lit behind it, and it fades
+        // after about a second, out of sight behind the boot message.
+        float streak(float u, float t, float s) {
+            float a = t - s;
+            if (a <= 0.0 || a > 1.2) return 0.0;
+            float x = u - 0.5 * a;
+            float lit = x < 0.0 ? 0.55 + 0.45 * exp(x / 0.1) : exp(-x * x / 0.0012);
+            return lit * smoothstep(0.0, 0.15, a) * (1.0 - smoothstep(0.55, 1.2, a));
+        }
+
+        // Brightness along a metal hairline: an even shine, barely drifting, and up to two streaks of light
+        // (starting at [s1] and [s2] seconds; negative for none).
+        float metal(float u, float t, float s1, float s2, float grain) {
+            float sheen = 0.55 + 0.15 * sin(u * (7.0 + 4.0 * grain) + t * (0.3 + 0.3 * grain) + grain * 2.0);
+            return 0.75 * (sheen + 0.9 * (streak(u, t, s1) + streak(u, t, s2)));
         }
 
         void main() {
@@ -179,7 +217,10 @@ object WaveShader {
 
             vec3 col;
             vec3 theme;
-            if (psp) {
+            if (uStyle > 1.5) {
+                col = originalBack(uv);
+                theme = mix(uK0, uK1, 0.5);
+            } else if (psp) {
                 col = pspBack(uv);
                 theme = mix(uK0, uK1, 0.5);
             } else {
@@ -190,30 +231,44 @@ object WaveShader {
                 theme = mix(uC0, uC1, 0.5);
             }
 
-            // Black veil with a glow rising from the bottom: grey at first, then in the theme colour.
-            // The black lifts from the bottom up: clear there by 2.9 s, at the top by 3.45 s (measured).
-            float veil = 1.0 - smoothstep(mix(2.75, 2.38, uv.y * uv.y), mix(3.45, 2.9, uv.y * uv.y * uv.y), bt);
-            float rise = sqrt(clamp(bt / 2.3, 0.0, 1.0));
+            // Before the burst: black, with a glow rising from the bottom, grey at first, then in the theme
+            // colour. Measured: it hugs the bottom edge, a third as bright there by 2.0 s and faint a quarter up.
+            float rise = sqrt(clamp(bt / 2.3, 0.0, 1.0)) * smoothstep(0.0, 0.8, bt); // eased in from black
             vec3 glowColor = mix(vec3(0.6), theme, smoothstep(0.9, 1.9, bt));
-            // Measured: it hugs the bottom edge, a third as bright there by 2.0 s and faint a quarter up.
-            vec3 dark = glowColor * rise * 0.34 * pow(smoothstep(0.5, 1.0, uv.y), 2.25);
-            col = mix(col, dark, veil);
+            vec3 pre = glowColor * rise * 0.34 * pow(smoothstep(0.5, 1.0, uv.y), 2.25);
 
-            float morph = smoothstep(2.45, 2.9, bt);
-            float appear = smoothstep(0.0, 0.15, bt); // out of the black, not a flash
+            // Where the lines run, in every style: the PSP's height.
+            float cy = 0.4975;
+
+            // The burst (measured on the PSP): it lights the band round the lines first and spreads up and
+            // down at about six screens a second; by 2.65 s the waves fill the screen at about a fifth of
+            // full brightness at the top and three quarters at the bottom; from 2.95 s all of it brightens
+            // together, reaching full at 3.45 s.
+            float burst = smoothstep(0.0, 0.16, (bt - 2.47) * 6.0 - abs(uv.y - cy));
+            float lift = smoothstep(2.93, 3.45, bt);
+            float shade = mix(0.2 + 0.58 * uv.y * uv.y, 1.0, lift);
+            float veil = 1.0 - lift;
+
+            // The wave edges peel off the lines and spread out with the burst.
+            float morph = smoothstep(2.44, 2.72, bt);
+            // The lines fade in slowly from black over the first second, starting gently (a thin bright
+            // line shows at even a tenth of its strength, so a quick fade looks like a pop).
+            float fx = clamp(bt / 1.0, 0.0, 1.0);
+            float appear = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
             vec3 tinted = psp ? mix(theme, vec3(1.0), 0.3) : min(mix(uC1, uC2, 0.5) * 1.25, vec3(1.0));
             vec3 lineColor = mix(vec3(0.91, 0.93, 0.96), tinted, smoothstep(1.1, 1.7, bt));
 
             // The haze gathering round the lines just before they burst.
-            float haze = smoothstep(1.6, 2.1, bt) * (1.0 - morph);
-            col += tinted * exp(-abs(uv.y - 0.4975) / 0.035) * 0.3 * haze;
+            float haze = smoothstep(1.6, 2.1, bt) * (1.0 - smoothstep(2.46, 2.6, bt));
+            // It and the lines lie over both the black and the burst, so the lines never blink out: they
+            // fade as they become the waves' edges.
+            vec3 over = tinted * exp(-abs(uv.y - cy) / 0.035) * 0.3 * haze;
 
             // The bundle of hairlines, as measured on the PSP (heights as parts of the screen, at 2.35 s; they
             // start a fifth closer together and spread slowly). The main ones: a fine pair above the
             // middle and a heavy double line below it. Between them two faint blue-lavender ones, and
             // two faint outer ones, all fading out towards the right.
             float spread = mix(0.8, 1.0, clamp(bt / 2.35, 0.0, 1.0));
-            float cy = 0.4975;
             // Ribbons 0 and 2 come from the upper main line, 1 and 3 from the lower one.
             float upperY = cy - 0.0225 * spread;
             float lowerY = cy + 0.0229 * spread;
@@ -222,46 +277,61 @@ object WaveShader {
             float d2 = uv.y - mix(upperY, vRest.z, morph);
             float d3 = uv.y - mix(lowerY, vRest.w, morph);
 
-            // The hairlines, fading out as they turn into ribbons.
-            float lineVis = appear * (1.0 - morph);
-            if (lineVis > 0.0 && abs(uv.y - cy) < 0.08) {
+            // The hairlines, fading out as they fan out into the waves.
+            // Every hairline bends with the main line beside it, so the whole bundle curls into the waves'
+            // edges, and is gone by 2.6 s, as on the PSP.
+            float lineVis = appear * (1.0 - smoothstep(2.46, 2.6, bt));
+            float shU = mix(upperY, vRest.x, morph) - upperY;
+            float shL = mix(lowerY, vRest.y, morph) - lowerY;
+            float shM = 0.5 * (shU + shL);
+            if (lineVis > 0.0 && abs(uv.y - cy) < 0.08 + 0.6 * morph) {
                 float left = smoothstep(0.7, 0.05, uv.x);
                 vec3 blue = mix(vec3(0.78, 0.85, 1.0), mix(tinted, vec3(0.8, 0.7, 1.0), 0.35), smoothstep(1.1, 1.7, bt));
-                vec3 h = hairline(d0, px, 0.9, 0.80, metal(uv.x, bt, 1.0, 0.38, 0.05, 0.0), lineColor)
-                    + hairline(uv.y - (cy - 0.0253 * spread), px, 0.8, 0.30 * left, metal(uv.x, bt, 1.0, 0.45, 0.71, 0.4), lineColor)
-                    + hairline(uv.y - (cy - 0.0086 * spread), px, 0.9, 0.60, metal(uv.x, bt, 1.0, 0.33, 0.37, 0.7), lineColor)
-                    + hairline(uv.y - (cy + 0.0005 * spread), px, 0.8, 0.45 * left, metal(uv.x, bt, 1.0, 0.52, 0.18, 0.2), blue)
-                    + hairline(uv.y - (cy + 0.0044 * spread), px, 0.8, 0.40 * left, metal(uv.x, bt, 1.0, 0.47, 0.55, 0.9), blue)
-                    + hairline(d1, px, 1.3, 1.00, metal(uv.x, bt, 1.0, 0.29, 0.62, 1.0), lineColor)
-                    + hairline(uv.y - (cy + 0.0275 * spread), px, 1.1, 0.80, metal(uv.x, bt, 1.0, 0.26, 0.90, 0.6), lineColor)
-                    + hairline(uv.y - (cy + 0.0294 * spread), px, 0.8, 0.40 * left, metal(uv.x, bt, 1.0, 0.36, 0.27, 0.3), lineColor);
-                col += h * lineVis;
+                vec3 h = hairline(d0, px, 0.9, 0.80, metal(uv.x, bt, 0.25, 1.9, 0.0), lineColor)
+                    + hairline(uv.y - (cy - 0.0253 * spread) - shU, px, 0.8, 0.30 * left, metal(uv.x, bt, 0.55, -9.0, 0.4), lineColor)
+                    + hairline(uv.y - (cy - 0.0086 * spread) - shU, px, 0.9, 0.60, metal(uv.x, bt, 0.75, -9.0, 0.7), lineColor)
+                    + hairline(uv.y - (cy + 0.0005 * spread) - shM, px, 0.8, 0.45 * left, metal(uv.x, bt, 0.05, 1.0, 0.2), blue)
+                    + hairline(uv.y - (cy + 0.0044 * spread) - shM, px, 0.8, 0.40 * left, metal(uv.x, bt, 0.08, 1.1, 0.9), blue)
+                    + hairline(d1, px, 1.3, 1.00, metal(uv.x, bt, 0.00, 0.9, 1.0), lineColor)
+                    + hairline(uv.y - (cy + 0.0275 * spread) - shL, px, 1.1, 0.80, metal(uv.x, bt, 1.10, -9.0, 0.6), lineColor)
+                    + hairline(uv.y - (cy + 0.0294 * spread) - shL, px, 0.8, 0.40 * left, metal(uv.x, bt, 0.02, 1.1, 0.3), lineColor);
+                over += h * lineVis;
             }
 
-            // The resting waves, growing out of the lines.
+            // The waves, growing out of the lines; while they swing they shine a little more, as on the PSP.
+            float swing = 1.0 + 1.2 * (1.0 - lift) * smoothstep(2.44, 2.66, bt);
+            // While the screen is dim the backdrop is dimmed more than the waves, which shine out of it in
+            // a pale tint of the colour, as on the PSP.
+            col *= shade;
+            float glowShade = mix(0.7, 1.0, lift);
+            vec3 white = mix(theme * 0.45 + 0.55, vec3(1.0), lift) * glowShade;
+            // and their sheets hang broader while they swing.
+            float broad = 1.0 + 2.5 * (1.0 - lift) * smoothstep(2.44, 2.66, bt);
             if (uStyle > 1.5) {
-                if (morph > 0.0) {
-                    float a1 = originalLayer(d0);
-                    float a2 = originalLayer(d1);
-                    col = mix(col, vec3(1.0), (1.0 - (1.0 - a1) * (1.0 - a2)) * morph);
-                }
+                // Two see-through sheets, each adding half of the colour's measured light to the backdrop,
+                // with a strip of a little more (or less) along the lower edge.
+                float a1 = smoothstep(-0.003, 0.003, d0);
+                float a2 = smoothstep(-0.003, 0.003, d1);
+                vec3 sheet = uO6 - vec3(128.0 / 255.0);
+                vec3 rim = (uO7 - vec3(128.0 / 255.0)) * (1.0 - clamp(d1 / 0.0556, 0.0, 1.0));
+                vec3 add = sheet * 0.5 * (a1 + a2) + rim * a2;
+                col = clamp(col + add * morph * min(swing, 1.6) * glowShade, 0.0, 1.0);
             } else if (psp) {
                 // Waves Classic: the upper line becomes the two top edges, the lower one the three below.
-                if (morph > 0.0) {
-                    float d4 = uv.y - mix(lowerY, vShim.x, morph);
-                    float a = classicEdge(d0, px, uv.x, 0.9, 0.12)
-                        + classicEdge(d2, px, uv.x, 0.8, 0.12)
-                        + classicEdge(d1, px, uv.x, 1.0, 0.10)
-                        + classicEdge(d3, px, uv.x, 0.4, 0.05)
-                        + classicEdge(d4, px, uv.x, 0.4, 0.05);
-                    col = mix(col, vec3(1.0), clamp(a * morph, 0.0, 0.85));
-                }
-            } else if (morph > 0.0) {
-                col += ribbon(d0, px, 0.0, vShim.x, veil) * morph;
-                col += ribbon(d1, px, 1.0, vShim.y, veil) * morph;
-                col += ribbon(d2, px, 2.0, vShim.z, veil) * morph * morph;
-                col += ribbon(d3, px, 3.0, vShim.w, veil) * morph * morph;
+                float d4 = uv.y - mix(lowerY, vShim.x, morph);
+                float a = classicEdge(d0, px, uv.x, 0.9, 1.0, broad)
+                    + classicEdge(d2, px, uv.x, 0.8, 1.0, broad)
+                    + classicEdge(d1, px, uv.x, 1.0, -1.0, broad)
+                    + classicEdge(d3, px, uv.x, 0.4, -1.0, 1.0)
+                    + classicEdge(d4, px, uv.x, 0.4, -1.0, 1.0);
+                col = mix(col, white, clamp(a * swing * morph, 0.0, 0.85));
+            } else {
+                col += ribbon(d0, px, 0.0, vShim.x, 0.0) * morph * swing * glowShade;
+                col += ribbon(d1, px, 1.0, vShim.y, 0.0) * morph * swing * glowShade;
+                col += ribbon(d2, px, 2.0, vShim.z, 0.0) * morph * morph * swing * glowShade;
+                col += ribbon(d3, px, 3.0, vShim.w, 0.0) * morph * morph * swing * glowShade;
             }
+            col = mix(pre, col, burst) + over;
             // The PSP's own styles keep the brightness they were measured at; Modern dims at night.
             gl_FragColor = vec4(min(col * mix(psp ? 1.0 : uBright, 1.0, veil), vec3(1.0)), 1.0);
         }
