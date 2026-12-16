@@ -537,6 +537,11 @@ class MainActivity : Activity(), XmbHost, BubbleHost {
      * can't be skipped.
      */
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // The volume keys always reach Android, whatever is on screen (the music clip editor included).
+        when (event.keyCode) {
+            android.view.KeyEvent.KEYCODE_VOLUME_UP, android.view.KeyEvent.KEYCODE_VOLUME_DOWN,
+            android.view.KeyEvent.KEYCODE_VOLUME_MUTE -> return super.dispatchKeyEvent(event)
+        }
         if (!started || intro != null || bootLocked) return true
         clipEditor?.let { return it.onKey(event.keyCode, event) }
         val code = event.keyCode
