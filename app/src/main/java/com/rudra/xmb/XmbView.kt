@@ -1051,12 +1051,14 @@ class XmbView(context: Context, private val host: XmbHost, private val font: Typ
         }
         item.value?.invoke()?.let { v ->
             text.textSize = 12f
-            textAlpha((ta * (1f - listOpen) * 220).toInt())
             text.textAlign = Paint.Align.RIGHT
             val right = min(vw - 24f, tx + 300f)
             val vy = if (subtitle != null) y - 5f else y + 5f // on the title line, clear of the detail
+            // A row scrolled up to the top lets its value fade before it reaches the clock.
+            val va = ta * (1f - listOpen) * ((vy - 24f) / 14f).coerceIn(0f, 1f)
+            textAlpha((va * 220).toInt())
             c.drawText(v, right, vy, text)
-            item.swatch?.invoke()?.let { drawSwatch(c, it, right - text.measureText(v) - 15f, vy - 4.5f, ta * (1f - listOpen)) }
+            item.swatch?.invoke()?.let { drawSwatch(c, it, right - text.measureText(v) - 15f, vy - 4.5f, va) }
         }
     }
 
