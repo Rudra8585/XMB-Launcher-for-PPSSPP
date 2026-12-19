@@ -1,5 +1,6 @@
 package com.rudra.xmb.desktop
 
+import com.rudra.xmb.ClassicWaves
 import com.rudra.xmb.WaveShader
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -47,6 +48,7 @@ class GlWaves private constructor(private val arena: Arena) {
     private lateinit var glUniform1f: MethodHandle
     private lateinit var glUniform2f: MethodHandle
     private lateinit var glUniform3f: MethodHandle
+    private lateinit var glUniform4f: MethodHandle
     private lateinit var glEnableVertexAttribArray: MethodHandle
     private lateinit var glVertexAttribPointer: MethodHandle
     private lateinit var glBindFramebuffer: MethodHandle
@@ -64,6 +66,11 @@ class GlWaves private constructor(private val arena: Arena) {
     private var uBright = 0; private var uBoot = 0; private var uStyle = -1
     private val uK = IntArray(6)
     private val uO = IntArray(9)
+    private val uG = IntArray(9)
+    private val uEdge = IntArray(ClassicWaves.SAMPLES)
+    private val edges = FloatArray(ClassicWaves.SAMPLES * 4)
+    private var uScene = -1
+    private val scene = FloatArray(4)
     private lateinit var quad: MemorySegment
     private var fbo = 0
     private var rbo = 0
@@ -111,6 +118,7 @@ class GlWaves private constructor(private val arena: Arena) {
         glUniform1f = ext("glUniform1f", v(JAVA_INT, JAVA_FLOAT))
         glUniform2f = ext("glUniform2f", v(JAVA_INT, JAVA_FLOAT, JAVA_FLOAT))
         glUniform3f = ext("glUniform3f", v(JAVA_INT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT))
+        glUniform4f = ext("glUniform4f", v(JAVA_INT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT))
         glEnableVertexAttribArray = ext("glEnableVertexAttribArray", v(JAVA_INT))
         glVertexAttribPointer = ext("glVertexAttribPointer", v(JAVA_INT, JAVA_INT, JAVA_INT, ValueLayout.JAVA_BYTE, JAVA_INT, ADDRESS))
         glGenFramebuffers = ext("glGenFramebuffers", v(JAVA_INT, ADDRESS))
@@ -151,6 +159,9 @@ class GlWaves private constructor(private val arena: Arena) {
         uBright = uniform("uBright"); uBoot = uniform("uBoot"); uStyle = uniform("uStyle")
         for (i in 0 until 6) uK[i] = uniform("uK$i")
         for (i in 0 until 9) uO[i] = uniform("uO$i")
+        for (i in 0 until 9) uG[i] = uniform("uG$i")
+        for (i in uEdge.indices) uEdge[i] = uniform("uEdge[$i]")
+        uScene = uniform("uScene")
 
         // As on the phone: a strip of thin columns, the wave shapes worked out at each column edge.
         val n = WaveShader.COLUMNS
@@ -196,6 +207,13 @@ class GlWaves private constructor(private val arena: Arena) {
         glUniform3f.invokeWithArguments(uC2, c[6], c[7], c[8])
         for (i in 0 until 6) glUniform3f.invokeWithArguments(uK[i], c[9 + i * 3], c[10 + i * 3], c[11 + i * 3])
         for (i in 0 until 9) glUniform3f.invokeWithArguments(uO[i], c[27 + i * 3], c[28 + i * 3], c[29 + i * 3])
+        for (i in 0 until 9) glUniform3f.invokeWithArguments(uG[i], c[54 + i * 3], c[55 + i * 3], c[56 + i * 3])
+        if (style == 1 || style == 2) {
+            if (style == 1) ClassicWaves.rest(time, boot, edges) else com.rudra.xmb.OriginalWaves.rest(time, boot, edges)
+            for (i in uEdge.indices) glUniform4f.invokeWithArguments(uEdge[i], edges[i * 4], edges[i * 4 + 1], edges[i * 4 + 2], edges[i * 4 + 3])
+            com.rudra.xmb.BootWaves.light(style, boot, scene)
+            glUniform4f.invokeWithArguments(uScene, scene[0], scene[1], scene[2], scene[3])
+        }
         glUniform1f.invokeWithArguments(uBright, bright)
         glUniform1f.invokeWithArguments(uBoot, boot)
         if (uStyle >= 0) glUniform1f.invokeWithArguments(uStyle, style.toFloat())

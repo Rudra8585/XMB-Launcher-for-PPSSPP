@@ -692,6 +692,8 @@ class BubbleView(context: Context, private val host: BubbleHost, private val fon
 
     fun onKey(keyCode: Int, event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return true
+        // A held confirm button counts once.
+        if (event.repeatCount > 0 && (keyCode == KeyEvent.KEYCODE_BUTTON_A || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)) return true
         val list = options
         if (list != null) {
             when (keyCode) {

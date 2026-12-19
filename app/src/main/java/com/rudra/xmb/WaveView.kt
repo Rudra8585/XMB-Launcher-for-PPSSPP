@@ -74,6 +74,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
     private fun floatsOf(p: Themes.Palette) = floatArrayOf(
         *rgb(p.c0), *rgb(p.c1), *rgb(p.c2), *rgb(p.k[4]), *rgb(p.k[5]), *rgb(p.k[6]), *rgb(p.k[7]), *rgb(p.k[8]), *rgb(p.k[9]),
         *rgb(p.o[0]), *rgb(p.o[1]), *rgb(p.o[2]), *rgb(p.o[3]), *rgb(p.o[4]), *rgb(p.o[5]), *rgb(p.o[6]), *rgb(p.o[7]), *rgb(p.o[8]),
+        *p.g,
     )
 
     private fun rgb(c: Int) = floatArrayOf(((c shr 16) and 255) / 255f, ((c shr 8) and 255) / 255f, (c and 255) / 255f)
@@ -86,6 +87,7 @@ class WaveView(context: Context) : GLSurfaceView(context) {
         @Volatile var lowPower = false
         @Volatile var style = 0
         private val colors = FloatArray(N) { -1f }
+        private var primed = false
         private var program = 0
         private var width = 1
         private var height = 1
@@ -96,6 +98,11 @@ class WaveView(context: Context) : GLSurfaceView(context) {
         private var uC2 = 0; private var uBright = 0; private var uBoot = 0; private var uStyle = 0
         private val uK = IntArray(6)
         private val uO = IntArray(9)
+        private val uG = IntArray(9)
+        private var uEdge = 0
+        private var uScene = 0
+        private val scene = FloatArray(4)
+        private val edges = FloatArray(ClassicWaves.SAMPLES * 4)
         private var bright = 1f
         private var brightAt = 0L
 
@@ -122,6 +129,9 @@ class WaveView(context: Context) : GLSurfaceView(context) {
             uStyle = GLES20.glGetUniformLocation(program, "uStyle")
             for (i in 0 until 6) uK[i] = GLES20.glGetUniformLocation(program, "uK$i")
             for (i in 0 until 9) uO[i] = GLES20.glGetUniformLocation(program, "uO$i")
+            for (i in 0 until 9) uG[i] = GLES20.glGetUniformLocation(program, "uG$i")
+            uEdge = GLES20.glGetUniformLocation(program, "uEdge")
+            uScene = GLES20.glGetUniformLocation(program, "uScene")
         }
 
         override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -145,7 +155,9 @@ class WaveView(context: Context) : GLSurfaceView(context) {
             lastDraw = System.nanoTime()
             // Ease towards a new theme instead of snapping, like the PSP does.
             val t = target
-            for (i in 0 until N) colors[i] = if (colors[i] < 0f) t[i] else colors[i] + (t[i] - colors[i]) * 0.05f
+            // (The first colours are taken as they are; the Classic patch's may lie below 0, so no sentinel.)
+            for (i in 0 until N) colors[i] = if (!primed) t[i] else colors[i] + (t[i] - colors[i]) * 0.05f
+            primed = true
             val time = if (animated) (System.nanoTime() - start) / 1e9f else frozenTime
             frozenTime = time
 
@@ -162,8 +174,16 @@ class WaveView(context: Context) : GLSurfaceView(context) {
             GLES20.glUniform3f(uC2, colors[6], colors[7], colors[8])
             for (i in 0 until 6) GLES20.glUniform3f(uK[i], colors[9 + i * 3], colors[10 + i * 3], colors[11 + i * 3])
             for (i in 0 until 9) GLES20.glUniform3f(uO[i], colors[27 + i * 3], colors[28 + i * 3], colors[29 + i * 3])
+            for (i in 0 until 9) GLES20.glUniform3f(uG[i], colors[54 + i * 3], colors[55 + i * 3], colors[56 + i * 3])
+            val boot = bootTime()
+            if (style == 1 || style == 2) {
+                if (style == 1) ClassicWaves.rest(time, boot, edges) else OriginalWaves.rest(time, boot, edges)
+                GLES20.glUniform4fv(uEdge, ClassicWaves.SAMPLES, edges, 0)
+                BootWaves.light(style, boot, scene)
+                GLES20.glUniform4fv(uScene, 1, scene, 0)
+            }
             GLES20.glUniform1f(uBright, bright)
-            GLES20.glUniform1f(uBoot, bootTime())
+            GLES20.glUniform1f(uBoot, boot)
             GLES20.glUniform1f(uStyle, style.toFloat())
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, (COLUMNS + 1) * 2)
         }
@@ -174,8 +194,8 @@ class WaveView(context: Context) : GLSurfaceView(context) {
             if (frozen >= 0f) return frozen
             val startAt = bootStart
             if (startAt == 0L) return DONE
-            val t = (System.nanoTime() - startAt) / 1e9f / WaveShader.BOOT_PACE
-            if (t > BOOT_SECONDS) bootStart = 0L
+            val t = WaveShader.bootAt((System.nanoTime() - startAt) / 1e9f, style)
+            if (t > WaveShader.bootSeconds(style)) bootStart = 0L
             return t
         }
 
@@ -201,9 +221,8 @@ class WaveView(context: Context) : GLSurfaceView(context) {
 
     companion object {
         /** After this many seconds the power-on scene has fully become the resting waves. */
-        private const val BOOT_SECONDS = 4f
-        /** Colours handed to the shader: the modern gradient's three, then the PSP backdrop's four. */
-        private const val N = 54
+        /** Colours handed to the shader: the modern gradient's 3, the PSP backdrop's 6, the Original's 9 and the Classic patch's 9. */
+        private const val N = 81
         private const val DONE = 1000f
         private const val LOW_SCALE = 0.6f
         private const val COLUMNS = WaveShader.COLUMNS

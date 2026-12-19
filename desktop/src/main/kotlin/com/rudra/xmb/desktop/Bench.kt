@@ -5,6 +5,19 @@ import com.rudra.xmb.Themes
 
 /** `--bench`: times the waves, the menu and the frame timer, for finding what makes the app slow. */
 object Bench {
+    /** --gameframes FOLDER TIMES: the game boot drawn over grey at set moments, for checking against the PSP. */
+    fun gameFrames(dir: String, times: List<Float>, caption: String?) {
+        val v = com.rudra.xmb.IntroView(android.content.Context(), com.rudra.xmb.IntroView.Mode.GAME, null, caption, "PSP", {}, {})
+        for (t in times) {
+            val im = java.awt.image.BufferedImage(960, 544, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            val g = im.createGraphics()
+            g.color = java.awt.Color(0xA03CA6); g.fillRect(0, 0, 960, 544)
+            v.frozenAt = t
+            v.setSize(960, 544); v.draw(android.graphics.Canvas(g))
+            javax.imageio.ImageIO.write(im, "png", java.io.File(dir, "g%04d.png".format((t * 1000).toInt())))
+        }
+    }
+
     fun run() {
         val w = Waves().apply { setPalette(Themes.current("original")) }
         repeat(5) { w.renderOnce(1920, 1080) }
@@ -25,10 +38,22 @@ object Bench {
             }
         }
 
+        // XMB_BOOTCPU=folder: the power-on scene drawn by the processor fallback, at XMB_BOOTTIMES, each style.
+        System.getenv("XMB_BOOTCPU")?.let { dir ->
+            val times = (System.getenv("XMB_BOOTTIMES") ?: "2.6,3.0,3.4,4.0").split(',').map { it.toFloat() }
+            for (style in 0..2) {
+                val cw = Waves().apply { this.style = style; setPalette(Themes.current(System.getenv("XMB_BOOTTHEME") ?: "Pink")) }
+                for (bt in times) {
+                    cw.renderBootAt(480, 270, bt)
+                    javax.imageio.ImageIO.write(cw.lastFrame(), "png", java.io.File(dir, "c%d_%04d.png".format(style, (bt * 1000).toInt())))
+                }
+            }
+        }
+
         val gl = GlWaves.create()
         if (gl != null) {
             val out = IntArray(1920 * 1080)
-            val c = FloatArray(54) { 0.5f }
+            val c = FloatArray(81) { 0.5f }
             repeat(5) { gl.render(1920, 1080, it.toFloat(), c, 1f, 1000f, out) }
             t = System.nanoTime()
             repeat(60) { gl.render(1920, 1080, it * 0.03f, c, 1f, 1000f, out) }
@@ -36,7 +61,7 @@ object Bench {
             val img = java.awt.image.BufferedImage(1920, 1080, java.awt.image.BufferedImage.TYPE_INT_RGB)
             Themes.current("original").let { p ->
                 fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
-                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b }
+                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b } + p.g
                 gl.render(1920, 1080, 20f, cc, 1f, 1000f, (img.raster.dataBuffer as java.awt.image.DataBufferInt).data)
                 javax.imageio.ImageIO.write(img, "png", java.io.File(System.getProperty("java.io.tmpdir"), "xmb-gl-waves.png"))
             }
@@ -47,7 +72,7 @@ object Bench {
                 val small = java.awt.image.BufferedImage(bw, bh, java.awt.image.BufferedImage.TYPE_INT_RGB)
                 fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
                 val p = Themes.current(System.getenv("XMB_BOOTTHEME") ?: "Pink")
-                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b }
+                val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b } + p.g
                 val times = (System.getenv("XMB_BOOTTIMES") ?: "2.1,2.28,2.41,2.48,2.58,2.67,2.79,2.93,3.13,3.28,3.49,3.83,4.34,5.51").split(',').map { it.toFloat() }
                 for (style in 0..2) for (bt in times) {
                     gl.render(bw, bh, bt, cc, 1f, bt, (small.raster.dataBuffer as java.awt.image.DataBufferInt).data, style = style)
@@ -60,7 +85,7 @@ object Bench {
                 fun rgb(v: Int) = floatArrayOf(((v shr 16) and 255) / 255f, ((v shr 8) and 255) / 255f, (v and 255) / 255f)
                 Themes.colours.forEachIndexed { i, base ->
                     for ((tag, p) in listOf("n" to base, "v" to Themes.vivid(base))) {
-                        val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b }
+                        val cc = rgb(p.c0) + rgb(p.c1) + rgb(p.c2) + rgb(p.k[4]) + rgb(p.k[5]) + rgb(p.k[6]) + rgb(p.k[7]) + rgb(p.k[8]) + rgb(p.k[9]) + p.o.map { rgb(it) }.reduce { a, b -> a + b } + p.g
                         gl.render(480, 272, 20f, cc, 1f, 1000f, (small.raster.dataBuffer as java.awt.image.DataBufferInt).data,
                             style = System.getenv("XMB_SWATCHSTYLE")?.toInt() ?: 1)
                         javax.imageio.ImageIO.write(small, "png", java.io.File(dir, "c%02d_%s.png".format(i, tag)))

@@ -29,6 +29,11 @@ abstract class AudioFile : AutoCloseable {
     /** The next piece of sound, or null at the end. */
     abstract fun read(): ByteArray?
 
+    /** Goes to [ms] where the file can; [read] then starts at [stampMs], at or a little before it. */
+    open fun seek(ms: Long): Boolean = false
+    /** When the piece [read] gave last starts, in ms (only where [seek] works). */
+    open val stampMs: Long get() = 0
+
     /** The whole file, for short sounds. */
     fun readAll(): ByteArray {
         val out = ByteArrayOutputStream()
@@ -87,6 +92,15 @@ abstract class AudioFile : AutoCloseable {
 /** Windows' Media Foundation source reader, asked for 16-bit PCM. */
 private class MediaFoundation private constructor(private val reader: MemorySegment, override val format: AudioFormat) : AudioFile() {
     private var ended = false
+    override var stampMs = 0L; private set
+
+    override fun seek(ms: Long): Boolean = Arena.ofConfined().use { a ->
+        coInit()
+        val at = a.allocate(24) // a PROPVARIANT holding a VT_I8, in 100 ns units
+        at.set(ValueLayout.JAVA_SHORT, 0, 20)
+        at.set(JAVA_LONG, 8, ms * 10_000)
+        (call(reader, 8, FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS), reader, a.allocate(16), at) as Int) >= 0
+    }
 
     override fun read(): ByteArray? {
         if (ended) return null
@@ -95,8 +109,9 @@ private class MediaFoundation private constructor(private val reader: MemorySegm
             while (true) {
                 val flags = a.allocate(JAVA_INT)
                 val sample = a.allocate(ADDRESS)
+                val stamp = a.allocate(JAVA_LONG)
                 val hr = call(reader, 9, FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS),
-                    reader, FIRST_AUDIO, 0, MemorySegment.NULL, flags, a.allocate(JAVA_LONG), sample) as Int
+                    reader, FIRST_AUDIO, 0, MemorySegment.NULL, flags, stamp, sample) as Int
                 if (hr < 0) { ended = true; return null }
                 val s = sample.get(ADDRESS, 0)
                 if ((flags.get(JAVA_INT, 0) and 2) != 0) ended = true // end of stream
@@ -111,7 +126,7 @@ private class MediaFoundation private constructor(private val reader: MemorySegm
                         val n = len.get(JAVA_INT, 0)
                         val bytes = data.get(ADDRESS, 0).reinterpret(n.toLong()).toArray(JAVA_BYTE)
                         call(buf, 4, FunctionDescriptor.of(JAVA_INT, ADDRESS), buf)
-                        if (bytes.isNotEmpty()) return bytes
+                        if (bytes.isNotEmpty()) { stampMs = stamp.get(JAVA_LONG, 0) / 10_000; return bytes }
                     } finally { release(buf) }
                 } finally { release(s) }
                 if (ended) return null

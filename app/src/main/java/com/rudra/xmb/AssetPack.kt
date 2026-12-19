@@ -252,6 +252,7 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
             "date_time", "folder_music", "folder_photo", "game_sharing", "home", "memstick", "memstick_fill",
             "network_update", "psp", "ps1", "ps2", "psp_game", "ps1_game", "ps2_game", "remote_play", "rss", "sound", "system_settings", "theme",
             "theme_wallpaper", "umd", "android_apps",
+            "youtube", "whatsapp", "game_streaming", "memstick_sd", "folder_video",
         )
 
         /**
@@ -287,6 +288,9 @@ class AssetPack(private val ctx: Context, private val enabled: Boolean = true) {
             "sound" to R.drawable.xmb_sound, "system_settings" to R.drawable.xmb_system_settings,
             "theme" to R.drawable.xmb_theme, "theme_wallpaper" to R.drawable.xmb_theme_wallpaper,
             "umd" to R.drawable.xmb_umd,
+            "youtube" to R.drawable.xmb_youtube, "whatsapp" to R.drawable.xmb_whatsapp,
+            "game_streaming" to R.drawable.xmb_game_streaming, "memstick_sd" to R.drawable.xmb_memstick_sd,
+            "folder_video" to R.drawable.xmb_folder_video,
         )
 
         private val DEFAULT_SOUNDS = mapOf(

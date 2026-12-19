@@ -64,6 +64,8 @@ class Game(
     val pic0 get() = if (disc || extra(DiscLibrary.BACKDROP) != null) null else asset("PIC0.PNG")
     val pic1 get() = if (disc) DiscLibrary.file(dir, DiscLibrary.BACKDROP) else extra(DiscLibrary.BACKDROP) ?: x4(GameLibrary.PIC1_X4) ?: asset("PIC1.PNG")
     val snd0 get() = if (disc || picked(DiscLibrary.MUSIC)) null else asset("SND0.AT3")
+    /** The moving icon, whose own music plays for a game without a SND0.AT3 (see Psmf.music). */
+    val musicMovie get() = if (disc || snd0 != null || music != null) null else asset("ICON1.PMF")
     /**
      * Music and movie of games that don't carry PSP ones, in any format Android plays (see [DiscLibrary]);
      * for a PSP game, only where the disc has none of its own or the player chose one.

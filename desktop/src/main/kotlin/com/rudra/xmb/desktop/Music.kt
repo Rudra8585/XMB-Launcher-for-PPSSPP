@@ -160,6 +160,9 @@ class OggFile private constructor(private val handle: MemorySegment, private val
 class MusicPlayer(private val name: String, private val level: () -> Float) {
     private class Session(val open: () -> AudioFile?, val fadeInMs: Long) {
         @Volatile var stop = false
+        /** Set to fade out slowly over this long before stopping, at the [duck] of that moment. */
+        @Volatile var fadeOutMs = 0L
+        @Volatile var duckThen = 1f
     }
 
     @Volatile private var session: Session? = null
@@ -179,9 +182,9 @@ class MusicPlayer(private val name: String, private val level: () -> Float) {
         Thread({ run(s) }, name).apply { isDaemon = true; start() }
     }
 
-    /** Fades out and stops; never blocks. */
-    fun stop() {
-        session?.stop = true
+    /** Fades out (over [fadeOutMs], or quickly) and stops; never blocks. */
+    fun stop(fadeOutMs: Long = 0L) {
+        session?.let { if (fadeOutMs > 0) { it.duckThen = duck; it.fadeOutMs = fadeOutMs } else it.stop = true }
         session = null
     }
 
@@ -189,6 +192,7 @@ class MusicPlayer(private val name: String, private val level: () -> Float) {
         var line: SourceDataLine? = null
         var shown = 0f // the gain last applied, eased towards the target
         var fade = 0f
+        var out = 1f // falls to 0 in a slow fade-out
         val fadeStep = { frames: Int, rate: Float -> frames / rate * 1000f / s.fadeInMs.coerceAtLeast(1) }
         try {
             while (!s.stop) {
@@ -210,7 +214,11 @@ class MusicPlayer(private val name: String, private val level: () -> Float) {
                         while (off < pcm.size && !s.stop) {
                             val n = minOf(piece, pcm.size - off)
                             fade = minOf(1f, fade + fadeStep(n / fmt.frameSize, fmt.frameRate))
-                            val target = fade * level().coerceIn(0f, 1f) * duck
+                            if (s.fadeOutMs > 0) {
+                                out = maxOf(0f, out - n / fmt.frameSize / fmt.frameRate * 1000f / s.fadeOutMs)
+                                if (out == 0f) s.stop = true
+                            }
+                            val target = fade * out * level().coerceIn(0f, 1f) * (if (s.fadeOutMs > 0) s.duckThen else duck)
                             shown += (target - shown) * 0.25f
                             scale(pcm, off, n, shown)
                             l.write(pcm, off, n)

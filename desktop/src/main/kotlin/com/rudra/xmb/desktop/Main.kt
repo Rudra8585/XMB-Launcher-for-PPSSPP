@@ -53,6 +53,7 @@ fun main(args: Array<String>) {
     // Pictures are read in memory: by default Java copies each one to a temporary file on disk first,
     // which held up the power-on scene for a sixth of a second as the game menu's pictures loaded.
     javax.imageio.ImageIO.setUseCache(false)
+    if (args.firstOrNull() == "--gameframes") { Bench.gameFrames(args[1], args[2].split(',').map { it.toFloat() }, args.getOrNull(3)); System.exit(0) }
     if ("--bench" in args) { Bench.run(); System.exit(0) }
     // --play-silent FILE: runs the music player for 3 s at volume 0 (checks it streams; nothing is heard).
     if (args.firstOrNull() == "--play-silent") {
@@ -69,7 +70,9 @@ fun main(args: Array<String>) {
         val paths = args.drop(1).flatMap { if (it.startsWith("@")) File(it.drop(1)).readLines(Charsets.UTF_8).filter { l -> l.isNotBlank() } else listOf(it) }
         for (p in paths) {
             val t = System.nanoTime()
-            val a = if (p.endsWith(".AT3", true)) AtracFile.open(File(p).readBytes()) else AudioFile.open(File(p))
+            val a = if (p.endsWith(".AT3", true)) AtracFile.open(File(p).readBytes())
+                else if (p.endsWith(".PMF", true)) com.rudra.xmb.media.Psmf.music(File(p).readBytes())?.let { AtracFile.open(it) }
+                else AudioFile.open(File(p))
             val pcm = a?.use { it.readAll() }
             val n = pcm?.size ?: -1
             var peak = 0; var sum = 0.0
@@ -87,11 +90,11 @@ fun main(args: Array<String>) {
  * Android app's own XmbView, and the boot animations its IntroView, drawn through the desktop
  * versions of Android's graphics classes; this builds the same menu contents, settings and options.
  */
-class App : XmbHost, com.rudra.xmb.BubbleHost {
+class App : XmbHost {
     private val frame = JFrame("XMB Launcher")
     private val ctx = Context()
     private val library = Library { SwingUtilities.invokeLater { libraryChanged() } }
-    private val sfx = Sfx({ Config.sfx }, Config.soundsDir, { Config.sfxVolume })
+    private val sfx = Sfx({ Config.sfx && !quietMinimized }, Config.soundsDir, { Config.sfxVolume })
     /** A game's music while the cursor rests on it, and the menu's background music (half as loud, as on the phone). */
     private val gameMusic = MusicPlayer("game-music") { Config.gameMusicVolume }
     private val bgm = MusicPlayer("bgm") { 0.5f * Config.bgmVolume }
@@ -113,10 +116,9 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         xmb = XmbView(ctx, this, Look.typeface)
         xmb.clock24 = Config.clock24
         xmb.setCategories(buildMenu(), start = 4)
-        favView = com.rudra.xmb.BubbleView(ctx, this, Look.typeface, "Favorite Apps").apply {
-            emptyText = "Press △ on a program in All Apps to add it here."
+        tour = com.rudra.xmb.TourView(ctx, Look.typeface) { sfx.play(it) }.apply {
+            paused = { xmb.hasDialog || intro != null || bootLocked || clipEditor != null || text != null }
         }
-        allView = com.rudra.xmb.BubbleView(ctx, this, Look.typeface, "All Apps").apply { emptyText = "Please wait..." }
         applyVibrant()
         waves.setPalette(palette())
         waves.animated = Config.waveAnimation
@@ -126,12 +128,12 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         setupWindow()
         sfx.preload()
         library.scan()
-        if (Config.bootAnim) playBoot() else { xmb.setChrome(1f, 1f, instant = true); waves.finishBoot(); startBgm() }
+        if (Config.bootAnim) playBoot() else { xmb.setChrome(1f, 1f, instant = true); waves.finishBoot(); startBgm(); later(800) { firstTour() } }
         later(if (Config.bootAnim) 9000 else 2000) { autoCheckForUpdate() }
-        // The bubble tabs' icons take a few seconds to draw: ready them in the background, before R1.
-        later(BUBBLES_AFTER_START_MS) { loadBubbles() }
         System.getenv("XMB_SCRIPT")?.let { runScript(it) }
         waves.onFrame = { panel.repaint() }
+        PcPicks.look { xmb.refresh() }
+        PcMedia.onThumb = { SwingUtilities.invokeLater { xmb.invalidate(); panel.repaint() } }
         // About 60 frames a second; the controller is read on the same beat.
         // Read the controller about 60 times a second; redraw only when something moved, as on the phone.
         Timer(15) {
@@ -139,10 +141,8 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
             if (!frame.isVisible || frame.state == JFrame.ICONIFIED) return@Timer
             waves.keepAlive()
             val now = System.nanoTime()
-            val tabsMoving = tabAnimStart != 0L
-            val viewWants = clipEditor?.let { now >= it.nextFrameAt } == true || (tabPos < 0.999f && now >= xmb.nextFrameAt) ||
-                (abs(1f - tabPos) < 0.999f && now >= favView.nextFrameAt) || (abs(2f - tabPos) < 0.999f && now >= allView.nextFrameAt)
-            if ((intro != null && !waves.booting) || tabsMoving || waves.frames != paintedWaves || viewWants || (background != null && Config.customBackground)) panel.repaint()
+            val viewWants = clipEditor?.let { now >= it.nextFrameAt } == true || now >= xmb.nextFrameAt || now >= tour.nextFrameAt || overlay?.busy == true
+            if ((intro != null && !waves.booting) || waves.frames != paintedWaves || viewWants || (background != null && Config.customBackground)) panel.repaint()
         }.start()
     }
 
@@ -174,20 +174,14 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         }
         val f1 = System.nanoTime()
         paintedWaves = waves.frames
-        stepTabs()
-        // The XMB and the two bubble tabs side by side, slid sideways; the waves behind them stay put.
-        for ((i, v) in listOf<android.view.View>(xmb, favView, allView).withIndex()) {
-            val off = (i - tabPos) * dw
-            if (abs(i - tabPos) >= 0.999f) continue
-            v.setSize(dw, dh)
-            val c = Canvas(g)
-            c.translate(off, 0f)
-            v.frameDrawn() // before drawing: what the view asks for while drawing is its next frame
-            v.draw(c)
-        }
+        xmb.setSize(dw, dh)
+        xmb.frameDrawn() // before drawing: what the view asks for while drawing is its next frame
+        xmb.draw(Canvas(g))
         drawMovie(g)
         clipEditor?.let { it.setSize(dw, dh); it.frameDrawn(); it.draw(Canvas(g)) }
+        overlay?.draw(Canvas(g), dw, dh)
         intro?.let { it.setSize(dw, dh); it.draw(Canvas(g)) }
+        tour.setSize(dw, dh); tour.frameDrawn(); tour.draw(Canvas(g))
         g.transform = t
         if (DEBUG) {
             val f2 = System.nanoTime()
@@ -225,8 +219,6 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
                     AwtKey.VK_ENTER, AwtKey.VK_SPACE -> KeyEvent.KEYCODE_ENTER
                     AwtKey.VK_ESCAPE, AwtKey.VK_BACK_SPACE -> KeyEvent.KEYCODE_ESCAPE
                     AwtKey.VK_TAB, AwtKey.VK_T, AwtKey.VK_CONTEXT_MENU -> KeyEvent.KEYCODE_BUTTON_Y
-                    AwtKey.VK_Q, AwtKey.VK_PAGE_UP -> KeyEvent.KEYCODE_BUTTON_L1
-                    AwtKey.VK_E, AwtKey.VK_PAGE_DOWN -> KeyEvent.KEYCODE_BUTTON_R1
                     else -> return
                 }
                 val n = held[e.keyCode]?.plus(1) ?: 0
@@ -240,10 +232,12 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         val mouse = object : MouseAdapter() {
             override fun mousePressed(e: MouseEvent) {
                 if (blocked()) return
+                // Over a photo or video: a click is ✕, the right button ○.
+                if (overlay != null) { key(if (SwingUtilities.isRightMouseButton(e)) KeyEvent.KEYCODE_ESCAPE else KeyEvent.KEYCODE_ENTER, 0); return }
                 when {
                     SwingUtilities.isRightMouseButton(e) -> key(KeyEvent.KEYCODE_BUTTON_Y, 0)
                     SwingUtilities.isMiddleMouseButton(e) -> key(KeyEvent.KEYCODE_ESCAPE, 0)
-                    else -> currentView().onTouchEvent(MotionEvent(MotionEvent.ACTION_DOWN, (e.x * dpi).toFloat(), (e.y * dpi).toFloat()))
+                    else -> { touched = true; currentView().onTouchEvent(MotionEvent(MotionEvent.ACTION_DOWN, (e.x * dpi).toFloat(), (e.y * dpi).toFloat())) }
                 }
             }
 
@@ -267,8 +261,8 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         // The app's own wave icon (desktop/icon), as on the exe; the menu's game icon if it's missing.
         frame.iconImage = IconPack::class.java.getResource("/app_icon.png")?.let { javax.imageio.ImageIO.read(it) } ?: Icons.icon("cat_game").img
         frame.addWindowListener(object : WindowAdapter() {
-            override fun windowActivated(e: WindowEvent) { backFromGame(); panel.requestFocusInWindow() }
-            override fun windowDeiconified(e: WindowEvent) { backFromGame() }
+            override fun windowActivated(e: WindowEvent) { wakeFromQuiet(); backFromGame(); panel.requestFocusInWindow() }
+            override fun windowDeiconified(e: WindowEvent) { wakeFromQuiet(); backFromGame() }
         })
         setFullscreen(Config.fullscreen)
         frame.isVisible = true
@@ -304,113 +298,19 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     private fun key(code: Int, repeat: Int) {
         if (blocked()) return
+        touched = true
         clipEditor?.let { it.onKey(code, KeyEvent(code, repeat)); return }
-        if (code == KeyEvent.KEYCODE_BUTTON_R1 || code == KeyEvent.KEYCODE_BUTTON_L1) {
-            if (repeat == 0 && !xmb.hasDialog) setTab(tab + if (code == KeyEvent.KEYCODE_BUTTON_R1) 1 else -1)
-            return
-        }
-        val view = tabView(tab)
-        if (view != null) {
-            when (code) {
-                KeyEvent.KEYCODE_BUTTON_SELECT -> { sfx.play(Sfx.Id.OK); openWindowsSettings(); return }
-                KeyEvent.KEYCODE_BUTTON_THUMBR -> { frame.state = JFrame.ICONIFIED; return }
-            }
-            // Esc is ○ on the PC; the bubbles know it as B.
-            val c = if (code == KeyEvent.KEYCODE_ESCAPE) KeyEvent.KEYCODE_BUTTON_B else code
-            view.onKey(c, KeyEvent(c, repeat))
-            return
-        }
+        overlay?.let { it.key(code); return }
+        if (tour.active && (tour.onKey(code) || tour.modal)) { panel.repaint(); return }
         xmb.onKeyDown(code, KeyEvent(code, repeat))
     }
 
-    // ---------------------------------------------------------------- the bubble tabs
-
-    private lateinit var favView: com.rudra.xmb.BubbleView
-    private lateinit var allView: com.rudra.xmb.BubbleView
-    private var tab = 0
-    /** Shown position, sliding towards [tab]: 0 the XMB, 1 Favorite Apps, 2 All Apps. */
-    private var tabPos = 0f
-    private var tabFrom = 0f
-    private var tabAnimStart = 0L
-
-    private fun tabView(i: Int): com.rudra.xmb.BubbleView? = when (i) { 1 -> favView; 2 -> allView; else -> null }
-
-    /** The view under the pointer's tab: the XMB or a bubble tab. */
-    private fun currentView(): android.view.View = clipEditor ?: tabView(tab) ?: xmb
-
-    /** As on the phone: R1 / L1 slide the XMB and the bubble tabs sideways. */
-    private fun setTab(n: Int) {
-        val to = n.coerceIn(0, 2)
-        if (to == tab) return
-        val from = tab
-        tab = to
-        if (from == 0) { hoverTimer?.stop(); musicTimer?.stop(); stopGameMusic(); stopMovie(); xmb.showPics(null, null) }
-        sfx.play(Sfx.Id.SLIDE)
-        if (to > 0) loadBubbles()
-        tabFrom = tabPos
-        tabAnimStart = System.nanoTime()
-        if (to == 0) hoverGame?.let { onGameFocus(it) }
-        // The bubbles shake as their tab slides past, like soft buttons on a moving tray.
-        val direction = if (to > from) 1 else -1
-        favView.kick(direction)
-        allView.kick(direction)
-        panel.repaint()
-    }
-
-    /** 380 ms, slowing at the end (Android's DecelerateInterpolator(1.6)). */
-    private fun stepTabs() {
-        if (tabAnimStart == 0L) return
-        val t = ((System.nanoTime() - tabAnimStart) / 380_000_000f).coerceIn(0f, 1f)
-        val eased = 1f - Math.pow((1f - t).toDouble(), 3.2).toFloat()
-        tabPos = tabFrom + (tab - tabFrom) * eased
-        if (t >= 1f) { tabPos = tab.toFloat(); tabAnimStart = 0L }
-    }
+    /** The view under the pointer: the XMB, or whatever is over it. */
+    private fun currentView(): android.view.View = clipEditor ?: (if (tour.modal) tour else null) ?: xmb
 
     private fun applyVibrant() {
         waves.setPalette(palette())
-        favView.vibrant = Config.vibrant
-        allView.vibrant = Config.vibrant
     }
-
-    /** All programs and the favourites, as bubbles. */
-    private fun loadBubbles() {
-        loader.execute {
-            val all = WindowsApps.installed()
-            val favs = WindowsApps.of(Config.favApps)
-            SwingUtilities.invokeLater {
-                allView.apps = all
-                allView.emptyText = "No programs found."
-                favView.apps = favs
-                panel.repaint()
-            }
-        }
-    }
-
-    override fun launchApp(app: com.rudra.xmb.AndroidApp) {
-        if (!WindowsApps.launch(app.pkg)) {
-            xmb.showDialog("${app.label} could not be opened.", listOf("OK")) { xmb.closeDialog() }
-            setTab(0)
-        }
-    }
-
-    /** △ on a bubble: favourites, and where the program is. */
-    override fun bubbleOptions(app: com.rudra.xmb.AndroidApp): List<XOption> {
-        val fav = app.pkg in Config.favApps
-        return listOf(
-            XOption(if (fav) "Remove from Favorite Apps" else "Add to Favorite Apps") {
-                Config.favApps = if (fav) Config.favApps - app.pkg else Config.favApps + app.pkg
-                loadBubbles()
-            },
-            XOption("Show in Folder") {
-                val target = Shortcuts.read(File(app.pkg))?.target ?: File(app.pkg)
-                try { Runtime.getRuntime().exec(arrayOf("explorer.exe", "/select,", target.path)) } catch (e: Exception) {}
-            },
-        )
-    }
-
-    override fun leaveBubbles() = setTab(0)
-
-    override fun drawStatusBar(c: android.graphics.Canvas) = xmb.drawStatusBar(c)
 
     // ---------------------------------------------------------------- power on
 
@@ -425,13 +325,16 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         warmIcons()
         later(1500) { warmIcons() }
         later(BOOT_HOLD_MS) {
-            showIntro(IntroView.Mode.BOOT, onCue = { sfx.play(Sfx.Id.BOOT, force = true) }) {
+            showIntro(IntroView.Mode.BOOT, onCue = {
+                sfx.play(Sfx.Id.BOOT, force = true)
+                later(1000) { startBgm(1800) } // it rises out of silence a second into the sequence
+            }) {
                 removeIntro()
-                startBgm(1800) // rising as the power-on sound ends
                 later(CLOCK_AFTER_BOOT_MS) { xmb.setChrome(0f, 1f, speed = 12f) }
                 later(MENU_AFTER_BOOT_MS) {
                     xmb.setChrome(1f, 1f, speed = 12f)
                     bootLocked = false
+                    firstTour()
                 }
             }
         }
@@ -453,7 +356,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     private fun showIntro(mode: IntroView.Mode, word: String? = null, onCue: () -> Unit, onDone: () -> Unit) {
         removeIntro()
-        intro = IntroView(ctx, mode, bootMessage(), null, word, onCue) { SwingUtilities.invokeLater(onDone) }
+        intro = IntroView(ctx, mode, bootMessage(), IconPack.text("gameboot"), word, onCue) { SwingUtilities.invokeLater(onDone) }
             .also {
                 it.font = com.rudra.xmb.Fonts.typeface(Config.font, Look.typeface, Config.ownFontFile)
                 if (mode == IntroView.Mode.BOOT && waves.booting) it.clock = { waves.bootSeconds }
@@ -467,8 +370,8 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
             ?: Config.bootMessage ?: IconPack.text("boot"))?.ifEmpty { null }
 
     /**
-     * For testing without touching other windows: XMB_SCRIPT="wait:9000,R1,wait:800,shot:fav,..." presses the
-     * menu's own keys (UP DOWN LEFT RIGHT OK BACK TRI L1 R1) and saves pictures of this window to XMB_SHOTS.
+     * For testing without touching other windows: XMB_SCRIPT="wait:9000,DOWN,wait:800,shot:list,..." presses the
+     * menu's own keys (UP DOWN LEFT RIGHT OK BACK TRI) and saves pictures of this window to XMB_SHOTS.
      */
     private fun runScript(script: String) {
         val dir = File(System.getenv("XMB_SHOTS") ?: System.getProperty("java.io.tmpdir"))
@@ -502,21 +405,282 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     // ---------------------------------------------------------------- the menu
 
+    // ---------------------------------------------------------------- tutorials
+
+    private lateinit var tour: com.rudra.xmb.TourView
+
+    /** The controls tutorial the first time the menu appears (test runs only with XMB_TOUR, and never saved). */
+    private fun firstTour() {
+        val testing = System.getenv("XMB_SCRIPT") != null
+        if (testing && System.getenv("XMB_TOUR") == null) return
+        if (!testing && Config.tutorialDone) return
+        controlsTour()
+    }
+
+    private fun step(title: String, text: String, buttons: List<String> = emptyList(), begin: () -> Unit = {},
+                     done: (() -> Boolean)? = null, onButton: ((Int) -> Boolean)? = null) =
+        com.rudra.xmb.TourView.Step(title, text, buttons, begin, done, onButton)
+
+    /**
+     * Settings › System Settings › Controls Tutorial, and the first run's: the keyboard's keys with a
+     * controller's beside them, tried out for real where it can be.
+     */
+    private fun controlsTour() {
+        xmb.popToRoot("Game")
+        var c0 = 0
+        var s0 = 0
+        tour.start(listOf(
+            step("Welcome to XMB Launcher", "This quick tutorial shows you the controls, on the keyboard and on a controller. It takes about a minute.",
+                listOf("Start", "Skip")),
+            step("Moving", "Press Left and Right (the arrow keys, or the D-pad on a controller) to move between the categories along the top.",
+                begin = { c0 = xmb.categoryIndex }, done = { xmb.categoryIndex != c0 }),
+            step("Moving", "Press Up and Down to move through a category's items. The mouse wheel works too.",
+                begin = { c0 = xmb.categoryIndex; s0 = xmb.selectedItem },
+                // A category with one item doesn't move, so a press counts too.
+                done = { (xmb.selectedItem != s0 || xmb.categoryIndex != c0 ||
+                    tour.lastKey == KeyEvent.KEYCODE_DPAD_UP || tour.lastKey == KeyEvent.KEYCODE_DPAD_DOWN) }),
+            step("Selecting", "Press Enter (A on a controller), or click, to open the item you're on: a list opens, or on a game, the game starts.",
+                done = { (xmb.inLevel || tour.lastKey == KeyEvent.KEYCODE_BUTTON_A || tour.lastKey == KeyEvent.KEYCODE_DPAD_CENTER ||
+                    tour.lastKey == KeyEvent.KEYCODE_ENTER) }),
+            step("Going Back", "Press Esc (B on a controller) to go back.", done = { xmb.atTop }),
+            step("Options", "Tab (Y on a controller, or a right-click) shows the options for the item you're on: for a game, its " +
+                "information, artwork and more. Esc closes them.", listOf("Next")),
+            step("Shortcuts", "On a controller, the View button opens Windows Settings, and pressing the right stick (R3) " +
+                "exits to the desktop: minimized with its sound off, or closed. Both are also at the bottom of Settings. " +
+                "F11 switches between full screen and a window.", listOf("Next")),
+            step("You're All Set", "To set XMB Launcher up like a game console, see Settings › System Settings › Console Setup Guide. " +
+                "You can take this tutorial again from Settings › System Settings › Controls Tutorial.", listOf("Done")),
+        ), canLeave = { xmb.atTop }) {
+            if (System.getenv("XMB_SCRIPT") == null) Config.tutorialDone = true
+        }
+    }
+
+    /** Settings › System Settings › Console Setup Guide: what to set so the PC works like a game console. */
+    private fun consoleGuide() {
+        tour.start(listOf(
+            step("Use It Like a Console",
+                "XMB Launcher can be the first thing you see when your PC starts, like a PSP. This guide goes through what to set up for that.",
+                listOf("Start", "Close")),
+            step("Start with Windows",
+                "To have the XMB come up when you sign in, put a shortcut to XMB Launcher in your Startup folder: copy the one on " +
+                    "your desktop or Start menu into it.",
+                listOf("Open Startup Folder", "Next"), onButton = { i ->
+                    if (i == 0) try { ProcessBuilder("explorer.exe", "shell:startup").start() } catch (e: Exception) {}
+                    i == 0
+                }),
+            step("Full Screen and a Controller",
+                "Turn on Settings › System Settings › Full Screen (F11 switches too), and connect an Xbox-style controller: the " +
+                    "D-pad moves, A selects, B goes back and Y shows options.",
+                listOf("Next")),
+            step("Your Games",
+                "Add the folders your games and shortcuts are in under Settings › Game Folder Settings, and choose each console's " +
+                    "emulator under Settings › Emulator Settings.",
+                listOf("Next")),
+            step("Settings to Change",
+                "In Settings › System Settings: turn on Power-On Animation and Game Boot Animation. In Theme Settings, Wave Style " +
+                    "Original or Classic gives the PSP's own look. In Sound Settings, turn on Animated Game Icons and Game Music Preview.",
+                listOf("Next")),
+            step("The Rest of Your PC",
+                "It stays close: View opens Windows Settings, and the right stick (R3) or Settings › Exit to Desktop takes you to " +
+                    "the desktop, leaving XMB Launcher minimized and silent or closing it. You're all set.",
+                listOf("Done")),
+        ), canLeave = { xmb.atTop }) {}
+    }
+
     private fun icon(name: String): Bitmap = Icons.icon(name).also { if (name.startsWith("memstick")) com.rudra.xmb.XmbView.Natural.icons += it }
 
     private lateinit var gameCat: XCategory
 
     private fun buildMenu(): List<XCategory> {
-        val memstick = icon("memstick_fill")
         val settings = XCategory("Settings", icon("cat_settings"), settingsItems())
-        val photo = XCategory("Photo", icon("cat_photo"), listOf(XItem("Memory Stick™", memstick, sub = XLevel({ emptyList() }, { "There are no images." }))))
-        val music = XCategory("Music", icon("cat_music"), listOf(XItem("Memory Stick™", memstick, sub = XLevel({ emptyList() }, { "There are no tracks." }))))
-        val video = XCategory("Video", icon("cat_video"), listOf(XItem("Memory Stick™", memstick, sub = XLevel({ emptyList() }, { "There are no videos." }))))
+        // The PC's own storage where the PSP has its Memory Stick, and each SD card or USB drive.
+        mediaVolumes = PcMedia.volumes()
+        val photo = XCategory("Photo", icon("cat_photo"), mediaVolumes.map { storageItem(it, PcMedia.Kind.PHOTO) }).also { photoCat = it }
+        val music = XCategory("Music", icon("cat_music"), mediaVolumes.map { storageItem(it, PcMedia.Kind.MUSIC) }).also { musicCat = it }
+        val video = XCategory("Video", icon("cat_video"), mediaVolumes.map { storageItem(it, PcMedia.Kind.VIDEO) }).also { videoCat = it }
         val game = XCategory("Game", icon("cat_game"), emptyList()).also { gameCat = it }
         game.items = gameMenuItems()
-        game.sel = (if (Config.savedDataUtility) 1 else 0).coerceAtMost(maxOf(0, game.items.size - 1)); game.anim = game.sel.toFloat()
-        val network = XCategory("Network", icon("cat_network"), listOf(XItem("Internet Browser", icon("browser"), action = { openBrowser() })))
+        game.sel = ((if (Config.gameStreaming) 1 else 0) + (if (Config.savedDataUtility) 1 else 0)).coerceAtMost(maxOf(0, game.items.size - 1)); game.anim = game.sel.toFloat()
+        val network = XCategory("Network", icon("cat_network"), listOf(
+            XItem("Internet Browser", icon("browser"), action = { openBrowser() }),
+            // On the PC these open in the browser.
+            XItem("YouTube", icon("youtube"), subtitle = { "Opens in the browser" }, action = { openWebApp("https://www.youtube.com/") }),
+            XItem("WhatsApp", icon("whatsapp"), subtitle = { "WhatsApp Web, in the browser" }, action = { openWebApp("https://web.whatsapp.com/") }),
+        ))
         return listOf(settings, photo, music, video, game, network)
+    }
+
+    /** Opens [url] in the browser and steps aside, minimized and silent, as Exit to Desktop does. */
+    private fun openWebApp(url: String) {
+        try {
+            Desktop.getDesktop().browse(java.net.URI(url))
+            minimizeQuietly()
+        } catch (e: Exception) {
+            xmb.showDialog("The web browser could not be opened.", listOf("OK")) { xmb.closeDialog() }
+        }
+    }
+
+    // ---------------------------------------------------------------- Game Streaming
+
+    private val streamingItem by lazy {
+        fun choose(then: Boolean) {
+            val all = PcPicks.choices()
+            xmb.showOptions(all.map { (key, label) ->
+                XOption(label) {
+                    Config.setPick("streaming", key)
+                    xmb.refresh()
+                    if (then) openStreaming(key, label)
+                }
+            })
+        }
+        XItem(
+            title = "Game Streaming", icon = icon("game_streaming"),
+            subtitle = {
+                val now = PcPicks.current(Config.pick("streaming"))
+                if (!PcPicks.ready) "Looking for apps..." else if (now == null) "Choose which app this opens" else now.second
+            },
+            options = { listOf(XOption("Choose App") { choose(then = false) }) },
+            action = {
+                val now = PcPicks.current(Config.pick("streaming"))
+                if (!PcPicks.ready) Unit else if (now == null) choose(then = true) else openStreaming(now.first, now.second)
+            },
+        )
+    }
+
+    private fun openStreaming(key: String, label: String) {
+        if (PcPicks.open(key)) minimizeQuietly()
+        else xmb.showDialog("$label could not be opened.", listOf("OK")) { xmb.closeDialog() }
+    }
+
+    // ---------------------------------------------------------------- Photo, Music and Video
+
+    private var mediaVolumes: List<PcMedia.Volume> = emptyList()
+    private lateinit var photoCat: XCategory
+    private lateinit var musicCat: XCategory
+    private lateinit var videoCat: XCategory
+    private val mediaScans = HashMap<Pair<PcMedia.Volume, PcMedia.Kind>, List<PcMedia.Folder>>()
+    private val mediaScanning = HashSet<Pair<PcMedia.Volume, PcMedia.Kind>>()
+    private val storageItems = HashMap<Pair<PcMedia.Volume, PcMedia.Kind>, XItem>()
+    private val folderItemCache = HashMap<Pair<PcMedia.Volume, PcMedia.Kind>, Pair<List<PcMedia.Folder>, List<XItem>>>()
+    private val mediaLoader = Executors.newSingleThreadExecutor { Thread(it, "media-scan").apply { isDaemon = true } }
+    /** A photo or video over the menu, taking the keys. */
+    private var overlay: PcOverlay? = null
+    private val tracks = PcTracks({ Config.bgmVolume.coerceAtLeast(0.05f) }) { SwingUtilities.invokeLater { onTracksChange() } }
+
+    private fun emptyMedia(kind: PcMedia.Kind) = when (kind) {
+        PcMedia.Kind.PHOTO -> "There are no images."
+        PcMedia.Kind.MUSIC -> "There are no tracks."
+        PcMedia.Kind.VIDEO -> "There are no videos."
+    }
+
+    private fun storageItem(v: PcMedia.Volume, kind: PcMedia.Kind): XItem = storageItems.getOrPut(v to kind) {
+        val key = v to kind
+        val folderIcon = icon(when (kind) { PcMedia.Kind.PHOTO -> "folder_photo"; PcMedia.Kind.MUSIC -> "folder_music"; PcMedia.Kind.VIDEO -> "folder_video" })
+        val level = XLevel(
+            items = { folderItems(key, folderIcon) },
+            emptyText = { if (key in mediaScanning && mediaScans[key] == null) "Please wait..." else emptyMedia(kind) },
+        )
+        lateinit var item: XItem
+        item = XItem(title = v.label, icon = icon(if (v.removable) "memstick_sd" else "memstick_fill"), action = {
+            scanMedia(key)
+            xmb.openLevel(item, level)
+        })
+        item
+    }
+
+    private fun scanMedia(key: Pair<PcMedia.Volume, PcMedia.Kind>) {
+        if (!mediaScanning.add(key)) return
+        mediaLoader.execute {
+            val folders = try { PcMedia.folders(key.first, key.second) } catch (e: Exception) { emptyList() }
+            SwingUtilities.invokeLater {
+                mediaScanning.remove(key)
+                mediaScans[key] = folders
+                xmb.refresh()
+            }
+        }
+    }
+
+    private fun folderItems(key: Pair<PcMedia.Volume, PcMedia.Kind>, icon: Bitmap): List<XItem> {
+        val folders = mediaScans[key] ?: return emptyList()
+        folderItemCache[key]?.takeIf { it.first === folders }?.let { return it.second }
+        val kind = key.second
+        val items = folders.map { f ->
+            val n = f.files.size
+            val files = fileItems(f, kind)
+            XItem(title = f.name, icon = icon, subtitle = { if (n == 1) "1 ${kind.noun}" else "$n ${kind.plural}" },
+                sub = XLevel(items = { files }, emptyText = { emptyMedia(kind) }, gameList = kind != PcMedia.Kind.MUSIC))
+        }
+        folderItemCache[key] = folders to items
+        return items
+    }
+
+    private fun fileItems(f: PcMedia.Folder, kind: PcMedia.Kind): List<XItem> {
+        val photoIcon = icon("cat_photo"); val videoIcon = icon("cat_video"); val trackIcon = icon("cat_music")
+        return f.files.mapIndexed { i, e ->
+            when (kind) {
+                PcMedia.Kind.PHOTO -> XItem(title = e.file.name, icon = photoIcon, pictureOf = { PcMedia.thumb(e, kind) }, action = { showOverlay(PcPhotoView(Look.typeface, f.files, i, { sfx.play(it) }, { panel.repaint() }) { closeOverlay() }) })
+                PcMedia.Kind.VIDEO -> XItem(title = e.title, icon = videoIcon, pictureOf = { PcMedia.thumb(e, kind) }, action = {
+                    if (tracks.active) tracks.stop()
+                    bgm.stop()
+                    showOverlay(PcVideoView(Look.typeface, f.files, i, { Config.bgmVolume.coerceAtLeast(0.05f) }, { sfx.play(it) }, { panel.repaint() }) { closeOverlay(); startBgm() })
+                })
+                PcMedia.Kind.MUSIC -> XItem(
+                    title = e.title, icon = trackIcon,
+                    subtitle = {
+                        if (tracks.current?.file == e.file) (if (tracks.paused) "Paused   " else "▶  ") + PcMedia.clock(tracks.position().first)
+                        else e.file.extension.uppercase()
+                    },
+                    options = {
+                        val here = tracks.current?.file == e.file
+                        listOf(XOption(if (here && !tracks.paused) "Pause" else "Play") { if (here) tracks.toggle() else tracks.play(f.files, i) }) +
+                            (if (tracks.active) listOf(XOption("Stop") { tracks.stop() }) else emptyList())
+                    },
+                    action = { if (tracks.current?.file == e.file) tracks.toggle() else tracks.play(f.files, i) },
+                )
+            }
+        }
+    }
+
+    private fun showOverlay(o: PcOverlay) {
+        if (overlay != null) return
+        overlay = o
+        hoverTimer?.stop(); musicTimer?.stop()
+        panel.repaint()
+    }
+
+    private fun closeOverlay() {
+        overlay = null
+        panel.repaint()
+    }
+
+    /** The background music steps aside while the player's own plays; the time shown keeps moving. */
+    private fun onTracksChange() {
+        if (tracks.active) bgm.stop() else if (!quietMinimized && overlay == null) startBgm()
+        tracksTimer?.stop()
+        if (tracks.active) tracksTimer = Timer(500) { xmb.invalidate(); panel.repaint() }.apply { start() }
+        xmb.invalidate()
+        panel.repaint()
+    }
+
+    private var tracksTimer: Timer? = null
+
+    /** Back at the menu: a drive may have come or gone. */
+    private fun refreshMedia() {
+        if (!::photoCat.isInitialized) return
+        mediaLoader.execute {
+            val now = PcMedia.volumes()
+            SwingUtilities.invokeLater {
+                if (now != mediaVolumes) {
+                    mediaVolumes = now
+                    photoCat.items = now.map { storageItem(it, PcMedia.Kind.PHOTO) }
+                    musicCat.items = now.map { storageItem(it, PcMedia.Kind.MUSIC) }
+                    videoCat.items = now.map { storageItem(it, PcMedia.Kind.VIDEO) }
+                    for (c in listOf(photoCat, musicCat, videoCat)) { c.sel = c.sel.coerceIn(0, c.items.size - 1); c.anim = c.sel.toFloat() }
+                    xmb.refresh()
+                }
+                for (key in mediaScans.keys.toList()) if (key.first in now) scanMedia(key) else mediaScans.remove(key)
+            }
+        }
     }
 
     private fun toggle(title: String, icon: Bitmap, get: () -> Boolean, set: (Boolean) -> Unit, info: String? = null) = XItem(
@@ -646,6 +810,16 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         ),
         XItem(
             title = "System Settings", icon = icon("system_settings"), sub = level(
+                XItem(
+                    title = "Controls Tutorial", icon = icon("psp"),
+                    subtitle = { "How to move around, select, reach your programs and more" },
+                    action = { controlsTour() },
+                ),
+                XItem(
+                    title = "Console Setup Guide", icon = icon("psp"),
+                    subtitle = { "Set your PC up to work like a game console" },
+                    action = { consoleGuide() },
+                ),
                 toggle("Power-On Animation", icon("psp"), { Config.bootAnim }, { Config.bootAnim = it }),
                 XItem(
                     title = "Power-On Message", icon = icon("psp"),
@@ -664,6 +838,10 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
                     Config.savedDataUtility = it
                     refreshGameMenu()
                 }, info = "Shows PPSSPP's saved data at the top of the Game menu."),
+                toggle("Game Streaming", icon("game_streaming"), { Config.gameStreaming }, {
+                    Config.gameStreaming = it
+                    refreshGameMenu()
+                }, info = "Shows Game Streaming in the Game menu: your game streaming app (Moonlight, Steam Link, Parsec and the like)."),
                 toggle("Full Screen", icon("theme_wallpaper"), { Config.fullscreen }, { setFullscreen(it) },
                     info = "Fill the screen, or show the menu in a window. F11 switches too."),
                 XItem(
@@ -700,6 +878,11 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
             subtitle = { "Also opens with Select." },
             action = { openWindowsSettings() },
         ),
+        XItem(
+            title = "Exit to Desktop", icon = icon("system_settings"),
+            subtitle = { "Minimize with the sound off, or close. Also R3." },
+            action = { exitToDesktop() },
+        ),
     )
 
     private fun palette(key: String = Config.theme): Themes.Palette = Themes.current(key).let { if (Config.vibrant) Themes.vivid(it) else it }
@@ -710,8 +893,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
     private fun applyFont() {
         val f = com.rudra.xmb.Fonts.typeface(Config.font, Look.typeface, Config.ownFontFile)
         xmb.setFont(f)
-        favView.setFont(f)
-        allView.setFont(f)
+        tour.setFont(f)
         xmb.refresh()
     }
 
@@ -930,7 +1112,9 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
     /** Saved Data Utility, then the consoles, then Add Console (as on the phone). */
     private fun gameMenuItems(): List<XItem> {
         val consoles = shownConsoles()
-        val items = (if (Config.savedDataUtility) listOf(savedDataItem) else emptyList()) + consoles.map(::consoleItemFor)
+        // At the top, as the PSP has Game Sharing: the player's game streaming app.
+        val items = (if (Config.gameStreaming) listOf(streamingItem) else emptyList()) +
+            (if (Config.savedDataUtility) listOf(savedDataItem) else emptyList()) + consoles.map(::consoleItemFor)
         return if (consoles.isEmpty() && library.scanning) items + waitItem else items + addConsoleItem
     }
 
@@ -1005,11 +1189,16 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         xmb.refresh()
     }
 
+    /** The player has pressed something: from then on the cursor stays where they put it. */
+    private var touched = false
+
     private fun refreshGameMenu() {
         val was = gameCat.items.getOrNull(gameCat.sel)
         gameCat.items = gameMenuItems()
         gameCat.items.indexOf(was).takeIf { it >= 0 }?.let { gameCat.sel = it; gameCat.anim = it.toFloat() }
         gameCat.sel = gameCat.sel.coerceIn(0, maxOf(0, gameCat.items.size - 1))
+        // While the consoles are still coming in after the start, it waits on the first of them.
+        if (!touched) gameCat.items.indexOfFirst { consoleOf(it) != null }.takeIf { it >= 0 }?.let { gameCat.sel = it; gameCat.anim = it.toFloat() }
         xmb.refresh()
     }
 
@@ -1186,15 +1375,19 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     /** The game's own SND0, else a song from the Game Music Folder; the background music dips under it. */
     private fun startGameMusic(game: Game) {
-        if (!Config.gameMusic || launching || tab != 0 || hoverGame !== game) return
+        if (!Config.gameMusic || launching || quietMinimized || hoverGame !== game) return
         // The player's own choice first, then the game's own music, then a song from the music folder.
         val chosen = game.music
         val snd0 = if (chosen == null) game.snd0 else null
-        val song = chosen ?: if (snd0 == null) GameMusic.songFor(game.title) ?: GameMusic.songFor(game.originalTitle) else null
-        if (snd0 == null && song == null) return
+        // A game without one may have music in its moving icon instead (LittleBigPlanet).
+        val inMovie = if (chosen == null && snd0 == null) game.icon1?.let { f ->
+            try { com.rudra.xmb.media.Psmf.music(f.readBytes()) } catch (e: Exception) { null }
+        } else null
+        val song = chosen ?: if (snd0 == null && inMovie == null) GameMusic.songFor(game.title) ?: GameMusic.songFor(game.originalTitle) else null
+        if (snd0 == null && inMovie == null && song == null) return
         bgm.duck = 0f
         gameMusic.play {
-            if (snd0 != null) AtracFile.open(snd0.readBytes()) else AudioFile.open(song!!)
+            if (snd0 != null) AtracFile.open(snd0.readBytes()) else if (inMovie != null) AtracFile.open(inMovie) else AudioFile.open(song!!)
         }
     }
 
@@ -1207,12 +1400,12 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     private fun startMovie(game: Game) {
         val f = game.icon1 ?: return
-        if (!Config.iconVideo || launching || tab != 0 || hoverGame !== game) return
+        if (!Config.iconVideo || launching || quietMinimized || hoverGame !== game) return
         loader.execute {
             val frames = try { Icon1.decode(f.readBytes()) } catch (e: Exception) { null } ?: return@execute
             SwingUtilities.invokeLater {
-                if (hoverGame !== game || launching || tab != 0) return@invokeLater
-                movie = frames; movieGame = game; movieStart = System.nanoTime()
+                if (hoverGame !== game || launching || quietMinimized) return@invokeLater
+                movie = frames; movieGame = game; movieStart = System.nanoTime(); movieFade = 0L
                 movieTimer?.stop()
                 movieTimer = Timer(15) { panel.repaint() }.apply { start() }
             }
@@ -1221,18 +1414,29 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
 
     private fun stopMovie() {
         movieTimer?.stop(); movieTimer = null
-        movie = null; movieGame = null
+        movie = null; movieGame = null; movieFade = 0L
         panel.repaint()
+    }
+
+    /** When the playing movie began to fade out; 0 while it plays. */
+    private var movieFade = 0L
+
+    /** Fades the movie out over a fifth of a second, wherever its box goes meanwhile. */
+    private fun fadeMovie() {
+        if (movie != null && movieFade == 0L) movieFade = System.nanoTime()
     }
 
     /** The movie's current picture over the game's icon, fading in over its first fifth of a second. */
     private fun drawMovie(g: Graphics2D) {
         val frames = movie ?: return
         val r = iconRect ?: return
-        if (tabPos != 0f) return
         val t = System.nanoTime() - movieStart
         val img = frames[((t / Icon1.FRAME_NS) % frames.size).toInt()]
-        val a = (t / 200_000_000f).coerceIn(0f, 1f)
+        var a = (t / 200_000_000f).coerceIn(0f, 1f)
+        if (movieFade != 0L) {
+            a *= 1f - (System.nanoTime() - movieFade) / 200_000_000f
+            if (a <= 0f) { SwingUtilities.invokeLater { if (movieFade != 0L) stopMovie() }; return }
+        }
         val old = g.composite
         if (a < 1f) g.composite = java.awt.AlphaComposite.getInstance(java.awt.AlphaComposite.SRC_OVER, a)
         g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
@@ -1245,8 +1449,10 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         bgm.duck = 1f
     }
 
-    /** The player's own background music, if switched on and chosen ([fadeInMs] after the power-on sound). */
+    /** The player's own background music, if switched on and chosen (rising over [fadeInMs]). */
     private fun startBgm(fadeInMs: Long = 1000) {
+        if (launching || gameRunning || quietMinimized) return // silent until the player is back
+        if (tracks.active || overlay is PcVideoView) return // the player's own music or video has the sound
         val f = sfx.customFile("bgm")
         if (!Config.bgm || f == null) { bgm.stop(); return }
         bgm.play(fadeInMs) { AudioFile.open(f) }
@@ -1257,9 +1463,8 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         hoverGame = game
         hoverTimer?.stop()
         musicTimer?.stop()
-        movieTimer?.stop()
         stopGameMusic()
-        stopMovie()
+        fadeMovie() // carried along with its box as it moves away
         xmb.showPics(null, null)
         if (game == null) return
         musicTimer = later(900) { startGameMusic(game); startMovie(game) }
@@ -1281,15 +1486,55 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         return out
     }
 
-    override fun onIconRect(rect: RectF?) {
+    override fun onIconRect(rect: RectF?, still: Boolean) {
         iconRect = rect
-        // The menu moved on (a popup, the options, another level): the movie stops, as on the PSP.
-        if (rect == null && movie != null) stopMovie()
+        // The menu moved on (another game, a popup, the options, another level): the movie fades out,
+        // carried along with the box, as on the PSP.
+        if (rect == null) { if (movie != null) stopMovie() } else if (!still) fadeMovie()
     }
 
     override fun onSelectButton() = openWindowsSettings()
 
-    override fun onR3Button() { frame.state = JFrame.ICONIFIED }
+    override fun onR3Button() = exitToDesktop()
+
+    /** Minimized by Exit to Desktop: every sound off until the window comes back. */
+    @Volatile private var quietMinimized = false
+
+    /**
+     * Settings › Exit to Desktop, and R3 (pressing the right stick): back to the Windows desktop, either
+     * keeping XMB Launcher open, minimized and silent, or closing it.
+     */
+    private fun exitToDesktop() {
+        xmb.showDialog("Exit to the desktop?\nMinimize keeps XMB Launcher open, with its sound off, ready to come back to.",
+            listOf("Minimize", "Close", "Cancel"), selected = 0) { b ->
+            xmb.closeDialog()
+            when (b) {
+                0 -> minimizeQuietly()
+                1 -> System.exit(0)
+            }
+        }
+    }
+
+    private fun minimizeQuietly() {
+        quietMinimized = true
+        if (tracks.active) tracks.stop()
+        (overlay as? PcVideoView)?.close()
+        hoverTimer?.stop(); musicTimer?.stop()
+        stopGameMusic()
+        stopMovie()
+        bgm.stop()
+        frame.state = JFrame.ICONIFIED
+    }
+
+    /** Back from Exit to Desktop's minimize: the sound comes back on. */
+    private fun wakeFromQuiet() {
+        if (!quietMinimized) return
+        quietMinimized = false
+        PcPicks.look { xmb.refresh() } // apps may have come or gone
+        refreshMedia()
+        startBgm()
+        hoverGame?.let { onGameFocus(it) }
+    }
 
     override fun onExit() {
         xmb.showDialog("Do you want to exit?", listOf("Yes", "No"), selected = 1) { b ->
@@ -1376,8 +1621,8 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         launching = true
         hoverTimer?.stop()
         musicTimer?.stop()
+        bgm.stop(1000) // it fades away under the launch; before the game's music stops, which would let it back in
         stopGameMusic(); stopMovie()
-        bgm.stop()
         val go = {
             val started = try {
                 if (program == null) {
@@ -1397,6 +1642,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
                 gameRunning = true
             } else {
                 launching = false
+                startBgm()
                 removeIntro()
                 xmb.setChrome(1f, 1f)
                 val name = if (program == null) game.title else program.first.name
@@ -1727,6 +1973,7 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
                     GameMedia.BACKDROP -> if (g.pic1 != null) "Own" else "None"
                     else -> when {
                         g.snd0 != null -> "Disc"
+                        g.icon1?.let { f -> try { com.rudra.xmb.media.Psmf.music(f.readBytes()) } catch (e: Exception) { null } } != null -> "Disc"
                         GameMusic.songFor(g.title) != null || GameMusic.songFor(g.originalTitle) != null -> "Music folder"
                         else -> "None"
                     }
@@ -1942,9 +2189,8 @@ class App : XmbHost, com.rudra.xmb.BubbleHost {
         private val DEBUG = System.getenv("XMB_DEBUG") != null
         private const val CLOCK_AFTER_BOOT_MS = 0L
         private val WAVE_STYLES = listOf("original" to "Original", "classic" to "Waves Classic", "modern" to "Waves Modern")
-        private val MENU_AFTER_BOOT_MS = (650L * com.rudra.xmb.WaveShader.BOOT_PACE).toLong()
+        private val MENU_AFTER_BOOT_MS = (350L * com.rudra.xmb.WaveShader.BOOT_PACE).toLong()
         private const val BOOT_HOLD_MS = 600L
-        private const val BUBBLES_AFTER_START_MS = 6000L
 
         /** Consoles an emulator can be chosen for. */
         private val EMULATED = Console.values().filter { it != Console.WINDOWS && it != Console.ANDROID }

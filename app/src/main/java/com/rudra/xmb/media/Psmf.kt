@@ -2,7 +2,7 @@ package com.rudra.xmb.media
 
 /**
  * A PSP game's animated icon (ICON1.PMF, PSMF): its H.264 video pulled out of the MPEG program stream and
- * split into access units. Shared by the phone (PmfPlayer, MediaCodec) and the PC (Windows' own decoder).
+ * splitsplit into access units, and its music if it has any. Shared by the phone (PmfPlayer, MediaCodec) and the PC (Windows' own decoder).
  */
 object Psmf {
     class Units(val sps: ByteArray?, val pps: ByteArray?, val frames: List<ByteArray>)
@@ -10,7 +10,41 @@ object Psmf {
     private val START = byteArrayOf(0, 0, 0, 1)
 
     /** Pulls the H.264 elementary stream (PES id 0xE0) out of a PSMF file. */
-    fun demuxVideo(pmf: ByteArray): ByteArray {
+    fun demuxVideo(pmf: ByteArray) = demux(pmf, 0xE0, 0)
+
+    /**
+     * The music inside a PSMF file, as a SND0.AT3 would hold it (a RIFF of ATRAC3+), or null when it has none.
+     * Some games (LittleBigPlanet) have no SND0.AT3 and keep their music in the moving icon instead.
+     */
+    fun music(pmf: ByteArray): ByteArray? {
+        // Private stream 1; each packet starts with four bytes of its own.
+        val es = demux(pmf, 0xBD, 4)
+        // Frames of the ATRAC3+ stream: 0F D0, two bytes of settings, four unused, then the sound itself.
+        if (es.size < 8 || es[0] != 0x0F.toByte() || es[1] != 0xD0.toByte()) return null
+        val b2 = es[2].toInt() and 0xFF
+        val size = ((((b2 and 3) shl 8) or (es[3].toInt() and 0xFF)) * 8) + 8
+        val channels = when ((b2 shr 2) and 7) { 1 -> 1; 2 -> 2; else -> return null }
+        val rate = when (b2 shr 5) { 0 -> 32000; 1 -> 44100; 2 -> 48000; else -> return null }
+        val sound = java.io.ByteArrayOutputStream(es.size)
+        var o = 0
+        while (o + 8 + size <= es.size && es[o] == 0x0F.toByte() && es[o + 1] == 0xD0.toByte()) {
+            sound.write(es, o + 8, size)
+            o += 8 + size
+        }
+        if (sound.size() == 0) return null
+        val out = java.nio.ByteBuffer.allocate(68 + sound.size()).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        out.put("RIFF".toByteArray()).putInt(60 + sound.size()).put("WAVEfmt ".toByteArray()).putInt(40)
+        out.putShort(0xFFFE.toShort()).putShort(channels.toShort()).putInt(rate).putInt((rate.toLong() * size / 2048).toInt())
+        out.putShort(size.toShort()).putShort(0).putShort(22).putShort(2048).putInt(if (channels == 2) 3 else 4)
+        for (v in ATRAC3PLUS) out.put(v.toByte())
+        out.put("data".toByteArray()).putInt(sound.size()).put(sound.toByteArray())
+        return out.array()
+    }
+
+    private val ATRAC3PLUS = intArrayOf(0xBF, 0xAA, 0x23, 0xE9, 0x58, 0xCB, 0x71, 0x44, 0xA1, 0x19, 0xFF, 0xFA, 0x01, 0xE4, 0xCE, 0x62)
+
+    /** The stream of the packets called [want], leaving out the first [skip] bytes of each. */
+    private fun demux(pmf: ByteArray, want: Int, skip: Int): ByteArray {
         fun be32(o: Int) = ((pmf[o].toInt() and 0xFF) shl 24) or ((pmf[o + 1].toInt() and 0xFF) shl 16) or
             ((pmf[o + 2].toInt() and 0xFF) shl 8) or (pmf[o + 3].toInt() and 0xFF)
         var o = 0
@@ -31,9 +65,9 @@ object Psmf {
                 id == 0xB9 -> o += 4
                 id >= 0xBB && o + 6 <= end -> {
                     val len = ((pmf[o + 4].toInt() and 0xFF) shl 8) or (pmf[o + 5].toInt() and 0xFF)
-                    if (id == 0xE0 && o + 9 <= end) {
+                    if (id == want && o + 9 <= end) {
                         val hdr = pmf[o + 8].toInt() and 0xFF
-                        val payload = o + 9 + hdr
+                        val payload = o + 9 + hdr + skip
                         val stop = minOf(end, o + 6 + len)
                         if (stop > payload) es.write(pmf, payload, stop - payload)
                     }

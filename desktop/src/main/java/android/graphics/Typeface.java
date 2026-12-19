@@ -18,6 +18,7 @@ public class Typeface {
         String name = family == null ? "Segoe UI" : switch (family) {
             case "sans-serif-light", "sans-serif-thin" -> "Segoe UI Light";
             case "sans-serif-medium" -> "Segoe UI Semibold";
+            case "arial" -> "Arial";
             case "sans-serif-condensed" -> "Bahnschrift SemiCondensed";
             case "serif" -> "Times New Roman";
             case "monospace" -> "Consolas";

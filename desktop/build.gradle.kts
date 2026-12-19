@@ -12,8 +12,8 @@ val shareCode by tasks.registering(Sync::class) {
         include("com/rudra/xmb/psp/**")
         // The menu itself, its boot animations and the console drawings: the very same code as on
         // the phone, drawn through desktop versions of the Android classes they use (src/main/java/android).
-        include("com/rudra/xmb/XmbView.kt", "com/rudra/xmb/IntroView.kt", "com/rudra/xmb/ConsoleArt.kt", "com/rudra/xmb/WaveShader.kt", "com/rudra/xmb/BubbleView.kt",
-            "com/rudra/xmb/MusicClipView.kt", "com/rudra/xmb/Sgdb.kt", "com/rudra/xmb/Updates.kt", "com/rudra/xmb/Fonts.kt", "com/rudra/xmb/media/Psmf.kt")
+        include("com/rudra/xmb/XmbView.kt", "com/rudra/xmb/IntroView.kt", "com/rudra/xmb/ConsoleArt.kt", "com/rudra/xmb/WaveShader.kt", "com/rudra/xmb/ClassicWaves.kt", "com/rudra/xmb/BootWaves.kt", "com/rudra/xmb/OriginalWaves.kt", "com/rudra/xmb/BubbleView.kt",
+            "com/rudra/xmb/MusicClipView.kt", "com/rudra/xmb/Sgdb.kt", "com/rudra/xmb/Updates.kt", "com/rudra/xmb/Fonts.kt", "com/rudra/xmb/media/Psmf.kt", "com/rudra/xmb/TourView.kt")
     }
     into(sharedSrc)
 }

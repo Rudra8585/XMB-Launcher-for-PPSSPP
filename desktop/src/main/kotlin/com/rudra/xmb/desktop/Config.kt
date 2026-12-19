@@ -126,6 +126,11 @@ object Config {
         get() = bool("bootAnim", true)
         set(v) = setBool("bootAnim", v)
 
+    /** The first-run tour has been seen (finished or skipped). */
+    var tutorialDone: Boolean
+        get() = bool("tutorialDone", false)
+        set(v) = setBool("tutorialDone", v)
+
     var bootMessage: String?
         get() = str("bootMessage")
         set(v) = setStr("bootMessage", v)
@@ -141,6 +146,13 @@ object Config {
     var lastUpdateCheck: Long
         get() = str("lastUpdateCheck")?.toLongOrNull() ?: 0L
         set(v) = setStr("lastUpdateCheck", v.toString())
+    /** The app (or "web:" page) chosen for Game › Game Streaming (PcPicks). */
+    fun pick(kind: String): String? = str("pick.$kind")
+    fun setPick(kind: String, v: String) = setStr("pick.$kind", v)
+    /** Game › Game Streaming is shown (System Settings can hide it). */
+    var gameStreaming: Boolean
+        get() = bool("gameStreaming", true)
+        set(v) = setBool("gameStreaming", v)
     var savedDataUtility: Boolean
         get() = bool("savedDataUtility", true)
         set(v) = setBool("savedDataUtility", v)
@@ -181,10 +193,6 @@ object Config {
     fun folderConsole(path: String): Console? = str("folderConsole.$path")?.let { Console.of(it) }
     fun setFolderConsole(path: String, c: Console?) = setStr("folderConsole.$path", c?.key)
 
-    /** The Favorite Apps tab: Start menu shortcuts, in the player's order. */
-    var favApps: List<String>
-        get() = list("favApps")
-        set(v) = setList("favApps", v)
 
     /** Names the player gave games, by game ID. */
     var gameNames: Map<String, String>
